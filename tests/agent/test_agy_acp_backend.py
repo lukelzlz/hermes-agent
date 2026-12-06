@@ -17,8 +17,9 @@ def test_agent_backend_registry_loads_bundled_agy_acp(monkeypatch):
 
     monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
     assert configured_backend() == "agy-acp"
-    # Hermes subagents default back to native (e.g. DeepSeek) so main=agy-acp + subagent=native coexist
+    # Hermes subagents and cron jobs default back to native (e.g. DeepSeek)
     assert configured_backend(SimpleNamespace(platform="subagent")) == "native"
+    assert configured_backend(SimpleNamespace(platform="cron")) == "native"
     assert configured_backend(SimpleNamespace(platform="subagent", backend="agy-acp")) == "agy-acp"
     backend = get_active_backend("agy-acp")
     assert backend is not None
