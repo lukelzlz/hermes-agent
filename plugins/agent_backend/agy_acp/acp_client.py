@@ -27,6 +27,7 @@ class AcpClientConfig:
     turn_timeout: float = 600.0
     init_timeout: float = 20.0
     enable_mcp_bridge: bool = True
+    expose_plugin_tools: bool = False
     thought_level: str = ""
     model: str = ""
     use_system_prompt_append: bool = False

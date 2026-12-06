@@ -235,6 +235,8 @@ def test_mcp_server_exposes_plugin_registered_tools(monkeypatch):
     from plugins.agent_backend.agy_acp import hermes_mcp_server
     from tools.registry import registry
 
+    monkeypatch.setenv("HERMES_EXPOSE_PLUGIN_TOOLS", "1")
+
     class _FakeMgr:
         _plugin_tool_names = {"demo_plugin_echo"}
 
@@ -267,3 +269,17 @@ def test_build_mcp_servers_carries_deliver_and_session_env(tmp_path):
     env_map = {e["name"]: e["value"] for e in servers[0]["env"]}
     assert env_map["HERMES_SESSION_ID"] == "s-99"
     assert env_map["HERMES_DEFAULT_DELIVER"] == "qqbot:12345"
+
+
+def test_slim_system_context_prefers_soul_and_platform_guidance(tmp_path):
+    from plugins.agent_backend.agy_acp.backend import _build_slim_system_context
+
+    (tmp_path / "SOUL.md").write_text("# SOUL\nI am XiaoLin.", encoding="utf-8")
+    (tmp_path / "memories").mkdir()
+    (tmp_path / "memories" / "MEMORY.md").write_text("Likes concise replies", encoding="utf-8")
+
+    ctx = _build_slim_system_context(tmp_path, platform="weixin", fallback_system_message="HUGE_FALLBACK")
+    assert "I am XiaoLin." in ctx
+    assert "Likes concise replies" in ctx
+    assert "HUGE_FALLBACK" not in ctx
+    assert "NEVER output local file:// links" in ctx

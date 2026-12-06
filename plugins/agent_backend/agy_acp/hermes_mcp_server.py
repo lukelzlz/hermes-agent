@@ -364,7 +364,9 @@ def _ensure_hermes_plugins_loaded() -> tuple[Any, Any]:
 
 
 def _plugin_mcp_tools() -> list[dict[str, Any]]:
-    """Convert Hermes plugin-registered tools into MCP tool schemas."""
+    """Convert Hermes plugin-registered tools into MCP tool schemas (opt-in to keep MCP RSS low)."""
+    if os.environ.get("HERMES_EXPOSE_PLUGIN_TOOLS") != "1":
+        return []
     try:
         mgr, registry = _ensure_hermes_plugins_loaded()
         names = set(getattr(mgr, "_plugin_tool_names", set())) - set(_HANDLERS)
@@ -388,6 +390,8 @@ def _plugin_mcp_tools() -> list[dict[str, Any]]:
 
 def _call_plugin_tool(name: str, args: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
     """Dispatch a Hermes plugin-registered tool via tools.registry.registry."""
+    if os.environ.get("HERMES_EXPOSE_PLUGIN_TOOLS") != "1":
+        return False, [{"type": "text", "text": f"Unknown tool: {name}"}]
     try:
         mgr, registry = _ensure_hermes_plugins_loaded()
         plugin_names = set(getattr(mgr, "_plugin_tool_names", set()))

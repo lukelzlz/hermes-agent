@@ -165,4 +165,5 @@ def maybe_run_backend_turn(
         stream_callback=stream_callback,
         turn_id=getattr(loop_state, "turn_id", None),
         config=cfg,
+        memory_context=str(getattr(loop_state, "_ext_prefetch_cache", "") or ""),
     )

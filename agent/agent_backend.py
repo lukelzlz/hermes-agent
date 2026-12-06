@@ -51,6 +51,7 @@ class AgentBackend(ProviderBase):
         stream_callback: Optional[Any] = None,
         turn_id: Any = None,
         config: Optional[Mapping[str, Any]] = None,
+        memory_context: str = "",
     ) -> Optional[dict[str, Any]]:
         """Execute one conversation turn and return a ``run_conversation`` result dict.
 

@@ -96,6 +96,7 @@ def _build_mcp_servers(
     *,
     session_id: str = "",
     default_deliver: str = "",
+    expose_plugin_tools: bool = False,
 ) -> list[dict[str, Any]]:
     if not enabled:
         return []
@@ -105,6 +106,8 @@ def _build_mcp_servers(
         env_list.append({"name": "HERMES_SESSION_ID", "value": session_id})
     if default_deliver:
         env_list.append({"name": "HERMES_DEFAULT_DELIVER", "value": default_deliver})
+    if expose_plugin_tools:
+        env_list.append({"name": "HERMES_EXPOSE_PLUGIN_TOOLS", "value": "1"})
     return [
         {
             "name": "hermes-bridge",
@@ -113,6 +116,50 @@ def _build_mcp_servers(
             "env": env_list,
         }
     ]
+
+
+def _read_optional_file(path: Path, max_chars: int = 4000) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8")[:max_chars].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _build_slim_system_context(
+    hermes_home: Path,
+    *,
+    platform: str = "",
+    fallback_system_message: str = "",
+) -> str:
+    """Build a compact Hermes persona + memory + bridge context (avoids 20KB tool bloat)."""
+    sections: list[str] = []
+    if soul := _read_optional_file(hermes_home / "SOUL.md", 3500):
+        sections.append(soul)
+    if user_md := _read_optional_file(hermes_home / "memories" / "USER.md", 2500):
+        sections.append(f"## USER.md\n{user_md}")
+    if mem_md := _read_optional_file(hermes_home / "memories" / "MEMORY.md", 2500):
+        sections.append(f"## MEMORY.md\n{mem_md}")
+
+    if not sections and fallback_system_message:
+        sections.append(fallback_system_message[:4000].strip())
+
+    is_chat_platform = bool(platform) and platform != "cli"
+    platform_line = (
+        f"Current channel: {platform} (mobile/chat-friendly plain text; NEVER output local file:// links; "
+        "to send an image/file attachment, call hermes_send_media and include MEDIA:<path> in your reply)."
+        if is_chat_platform
+        else f"Current channel: {platform or 'cli'}."
+    )
+    sections.append(
+        "## Hermes Bridge\n"
+        f"{platform_line}\n"
+        "Use `hermes-bridge` MCP tools (`hermes_memory_read`/`update`, `hermes_skills_list`/`read`/`write`, "
+        "`hermes_session_search`, `hermes_cronjob`, `hermes_send_media`, `hermes_delegate_subagent`) "
+        "when interacting with Hermes memory, skills, cron, or native subagents."
+    )
+    return "\n\n".join(sections)
 
 
 class AgyAcpBackend(AgentBackend):
@@ -148,6 +195,7 @@ class AgyAcpBackend(AgentBackend):
         )
         turn_timeout = float(settings.get("turn_timeout", 600.0))
         enable_mcp_bridge = bool(settings.get("enable_mcp_bridge", True))
+        expose_plugin_tools = bool(settings.get("expose_plugin_tools", False))
         thought_level = str(settings.get("thought_level") or "")
         model = str(settings.get("model") or "")
         return AcpClientConfig(
@@ -160,6 +208,7 @@ class AgyAcpBackend(AgentBackend):
             extra_env=extra_env,
             turn_timeout=turn_timeout,
             enable_mcp_bridge=enable_mcp_bridge,
+            expose_plugin_tools=expose_plugin_tools,
             thought_level=thought_level,
             model=model,
         )
@@ -191,6 +240,7 @@ class AgyAcpBackend(AgentBackend):
         stream_callback: Optional[Any] = None,
         turn_id: Any = None,
         config: Optional[Mapping[str, Any]] = None,
+        memory_context: str = "",
     ) -> Optional[dict[str, Any]]:
         settings = self.settings(config or {})
         client_cfg = self._build_client_config(settings)
@@ -208,6 +258,12 @@ class AgyAcpBackend(AgentBackend):
             client_cfg.enable_mcp_bridge,
             session_id=hermes_sid,
             default_deliver=default_deliver,
+            expose_plugin_tools=client_cfg.expose_plugin_tools,
+        )
+        slim_context = _build_slim_system_context(
+            hermes_home,
+            platform=platform,
+            fallback_system_message=system_message,
         )
         prompt_blocks = _to_acp_prompt_blocks(original_user_message if original_user_message is not None else user_message)
 
@@ -269,22 +325,24 @@ class AgyAcpBackend(AgentBackend):
         async def _execute():
             acp_sid = await client.create_or_resume_session(
                 cwd=cwd,
-                system_prompt_append=system_message if client_cfg.use_system_prompt_append else "",
+                system_prompt_append=slim_context if client_cfg.use_system_prompt_append else "",
                 mcp_servers=mcp_servers,
                 resume_session_id=existing_acp_sid,
             )
             blocks = list(prompt_blocks)
-            # Inject Hermes system context into the first turn of a new ACP session rather than
-            # _meta.antigravity.systemPrompt.append, which can trigger upstream 429 on large prompts.
+            prefix_parts: list[str] = []
+            # Inject compact Hermes persona/bridge context on the first turn of a new ACP session.
             if (
                 not client_cfg.use_system_prompt_append
-                and system_message
+                and slim_context
                 and (not existing_acp_sid or acp_sid != existing_acp_sid)
             ):
-                blocks = [
-                    {"type": "text", "text": f"<hermes_system_context>\n{system_message}\n</hermes_system_context>\n\n"},
-                    *blocks,
-                ]
+                prefix_parts.append(f"<hermes_system_context>\n{slim_context}\n</hermes_system_context>")
+            # Per-turn dynamic memory recall (e.g. Holographic prefetch)
+            if memory_context.strip():
+                prefix_parts.append(f"<memory_context>\n{memory_context.strip()}\n</memory_context>")
+            if prefix_parts:
+                blocks = [{"type": "text", "text": "\n\n".join(prefix_parts) + "\n\n"}, *blocks]
             return await client.run_prompt(
                 session_id=acp_sid,
                 prompt_blocks=blocks,
