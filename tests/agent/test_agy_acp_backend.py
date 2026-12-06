@@ -277,9 +277,15 @@ def test_slim_system_context_prefers_soul_and_platform_guidance(tmp_path):
     (tmp_path / "SOUL.md").write_text("# SOUL\nI am XiaoLin.", encoding="utf-8")
     (tmp_path / "memories").mkdir()
     (tmp_path / "memories" / "MEMORY.md").write_text("Likes concise replies", encoding="utf-8")
+    (tmp_path / "skills" / "devops" / "deploy").mkdir(parents=True)
+    (tmp_path / "skills" / "devops" / "deploy" / "SKILL.md").write_text("---\ndescription: Deploy services\n---\n", encoding="utf-8")
+    (tmp_path / "skills" / ".archive" / "old").mkdir(parents=True)
+    (tmp_path / "skills" / ".archive" / "old" / "SKILL.md").write_text("---\ndescription: Ignored\n---\n", encoding="utf-8")
 
     ctx = _build_slim_system_context(tmp_path, platform="weixin", fallback_system_message="HUGE_FALLBACK")
     assert "I am XiaoLin." in ctx
     assert "Likes concise replies" in ctx
+    assert "devops/deploy: Deploy services" in ctx
+    assert ".archive" not in ctx
     assert "HUGE_FALLBACK" not in ctx
     assert "NEVER output local file:// links" in ctx

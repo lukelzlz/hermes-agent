@@ -127,13 +127,47 @@ def _read_optional_file(path: Path, max_chars: int = 4000) -> str:
     return ""
 
 
+def _build_skills_index(hermes_home: Path, max_chars: int = 2500) -> str:
+    """Build a compact skill index (name + 1-line description) within ``max_chars``."""
+    sdir = hermes_home / "skills"
+    if not sdir.is_dir():
+        return ""
+    lines: list[str] = []
+    used = 0
+    truncated = False
+    for skill_md in sorted(sdir.rglob("SKILL.md")):
+        rel_parts = skill_md.relative_to(sdir).parts
+        if any(p.startswith(".") for p in rel_parts):
+            continue
+        name = skill_md.relative_to(sdir).parent.as_posix()
+        desc = ""
+        try:
+            for raw in skill_md.read_text(encoding="utf-8").splitlines()[:20]:
+                if raw.lower().startswith("description:"):
+                    desc = raw.split(":", 1)[1].strip().strip('"').strip("'")[:60]
+                    break
+        except Exception:
+            pass
+        entry = f"- {name}: {desc}" if desc else f"- {name}"
+        if used + len(entry) + 1 > max_chars:
+            truncated = True
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    if not lines:
+        return ""
+    if truncated:
+        lines.append("- ... (call `hermes_skills_list` for remaining skills)")
+    return "\n".join(lines)
+
+
 def _build_slim_system_context(
     hermes_home: Path,
     *,
     platform: str = "",
     fallback_system_message: str = "",
 ) -> str:
-    """Build a compact Hermes persona + memory + bridge context (avoids 20KB tool bloat)."""
+    """Build a compact Hermes persona + memory + skills index + bridge context."""
     sections: list[str] = []
     if soul := _read_optional_file(hermes_home / "SOUL.md", 3500):
         sections.append(soul)
@@ -141,6 +175,8 @@ def _build_slim_system_context(
         sections.append(f"## USER.md\n{user_md}")
     if mem_md := _read_optional_file(hermes_home / "memories" / "MEMORY.md", 2500):
         sections.append(f"## MEMORY.md\n{mem_md}")
+    if skills_idx := _build_skills_index(hermes_home, 2500):
+        sections.append(f"## Available Hermes Skills (call `hermes_skill_read` to load)\n{skills_idx}")
 
     if not sections and fallback_system_message:
         sections.append(fallback_system_message[:4000].strip())
