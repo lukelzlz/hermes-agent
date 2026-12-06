@@ -29,6 +29,7 @@ class AcpClientConfig:
     enable_mcp_bridge: bool = True
     thought_level: str = ""
     model: str = ""
+    use_system_prompt_append: bool = False
 
     def build_argv(self) -> list[str]:
         argv = [self.command, *self.args]
@@ -390,7 +391,7 @@ class AgyAcpClient:
                 "cwd": cwd,
                 "mcpServers": mcp_servers or [],
             }
-            if system_prompt_append:
+            if system_prompt_append and self.config.use_system_prompt_append:
                 params["_meta"] = {
                     "antigravity": {
                         "systemPrompt": {"append": system_prompt_append},

@@ -269,13 +269,25 @@ class AgyAcpBackend(AgentBackend):
         async def _execute():
             acp_sid = await client.create_or_resume_session(
                 cwd=cwd,
-                system_prompt_append=system_message,
+                system_prompt_append=system_message if client_cfg.use_system_prompt_append else "",
                 mcp_servers=mcp_servers,
                 resume_session_id=existing_acp_sid,
             )
+            blocks = list(prompt_blocks)
+            # Inject Hermes system context into the first turn of a new ACP session rather than
+            # _meta.antigravity.systemPrompt.append, which can trigger upstream 429 on large prompts.
+            if (
+                not client_cfg.use_system_prompt_append
+                and system_message
+                and (not existing_acp_sid or acp_sid != existing_acp_sid)
+            ):
+                blocks = [
+                    {"type": "text", "text": f"<hermes_system_context>\n{system_message}\n</hermes_system_context>\n\n"},
+                    *blocks,
+                ]
             return await client.run_prompt(
                 session_id=acp_sid,
-                prompt_blocks=prompt_blocks,
+                prompt_blocks=blocks,
                 stream_callback=_combined_stream,
                 tool_callback=_on_tool_event,
                 is_interrupted=_is_interrupted,
