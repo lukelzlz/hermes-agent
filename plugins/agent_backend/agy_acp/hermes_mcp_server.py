@@ -194,9 +194,17 @@ def _tool_cronjob(args: dict[str, Any]) -> str:
         allowed_keys = {
             "action", "job_id", "prompt", "schedule", "name", "repeat", "deliver",
             "include_disabled", "skill", "skills", "model", "provider", "workdir",
-            "timezone", "paused", "pinned",
+            "timezone", "paused", "pinned", "session_id",
         }
         call_kwargs = {k: v for k, v in args.items() if k in allowed_keys and v is not None}
+        if not call_kwargs.get("session_id") and os.environ.get("HERMES_SESSION_ID"):
+            call_kwargs["session_id"] = os.environ["HERMES_SESSION_ID"]
+        if (
+            action == "create"
+            and (not call_kwargs.get("deliver") or call_kwargs.get("deliver") == "origin")
+            and os.environ.get("HERMES_DEFAULT_DELIVER")
+        ):
+            call_kwargs["deliver"] = os.environ["HERMES_DEFAULT_DELIVER"]
         return str(cronjob(**call_kwargs))
     except Exception as exc:
         return f"Error executing Hermes cronjob: {exc}"

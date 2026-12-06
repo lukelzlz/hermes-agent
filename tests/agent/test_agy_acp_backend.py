@@ -257,3 +257,12 @@ def test_mcp_server_exposes_plugin_registered_tools(monkeypatch):
     })
     assert called["result"]["isError"] is False
     assert called["result"]["content"][0]["text"] == "echo:hello"
+
+
+def test_build_mcp_servers_carries_deliver_and_session_env(tmp_path):
+    from plugins.agent_backend.agy_acp.backend import _build_mcp_servers
+
+    servers = _build_mcp_servers(tmp_path, True, session_id="s-99", default_deliver="qqbot:12345")
+    env_map = {e["name"]: e["value"] for e in servers[0]["env"]}
+    assert env_map["HERMES_SESSION_ID"] == "s-99"
+    assert env_map["HERMES_DEFAULT_DELIVER"] == "qqbot:12345"

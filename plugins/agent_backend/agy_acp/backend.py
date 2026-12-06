@@ -90,16 +90,27 @@ def _to_acp_prompt_blocks(user_message: Any) -> list[dict[str, Any]]:
     return [{"type": "text", "text": str(user_message or "")}]
 
 
-def _build_mcp_servers(hermes_home: Path, enabled: bool) -> list[dict[str, Any]]:
+def _build_mcp_servers(
+    hermes_home: Path,
+    enabled: bool,
+    *,
+    session_id: str = "",
+    default_deliver: str = "",
+) -> list[dict[str, Any]]:
     if not enabled:
         return []
     server_script = str(Path(__file__).resolve().with_name("hermes_mcp_server.py"))
+    env_list = [{"name": "HERMES_HOME", "value": str(hermes_home)}]
+    if session_id:
+        env_list.append({"name": "HERMES_SESSION_ID", "value": session_id})
+    if default_deliver:
+        env_list.append({"name": "HERMES_DEFAULT_DELIVER", "value": default_deliver})
     return [
         {
             "name": "hermes-bridge",
             "command": sys.executable,
             "args": [server_script],
-            "env": [{"name": "HERMES_HOME", "value": str(hermes_home)}],
+            "env": env_list,
         }
     ]
 
@@ -151,10 +162,18 @@ class AgyAcpBackend(AgentBackend):
 
     def _get_client(self, cfg: AcpClientConfig) -> AgyAcpClient:
         global _CLIENT
+        old_client: Optional[AgyAcpClient] = None
         with _CLIENT_LOCK:
             if _CLIENT is None or _CLIENT.config != cfg:
+                old_client = _CLIENT
                 _CLIENT = AgyAcpClient(cfg)
-            return _CLIENT
+            current = _CLIENT
+        if old_client is not None:
+            try:
+                get_loop_thread().submit(old_client.close(), timeout=5.0)
+            except Exception:
+                logger.debug("Failed to close superseded AgyAcpClient", exc_info=True)
+        return current
 
     def run_turn(
         self,
@@ -176,8 +195,16 @@ class AgyAcpBackend(AgentBackend):
         hermes_home = Path(get_hermes_home())
         cwd = str(getattr(agent, "cwd", None) or resolve_agent_cwd() or os.getcwd())
         hermes_sid = str(getattr(agent, "session_id", None) or "")
+        platform = str(getattr(agent, "platform", None) or "").strip()
+        chat_id = str(getattr(agent, "chat_id", None) or "").strip()
+        default_deliver = f"{platform}:{chat_id}" if platform and chat_id and platform != "cli" else ""
         existing_acp_sid = _load_acp_session_id(hermes_home, hermes_sid)
-        mcp_servers = _build_mcp_servers(hermes_home, client_cfg.enable_mcp_bridge)
+        mcp_servers = _build_mcp_servers(
+            hermes_home,
+            client_cfg.enable_mcp_bridge,
+            session_id=hermes_sid,
+            default_deliver=default_deliver,
+        )
         prompt_blocks = _to_acp_prompt_blocks(original_user_message if original_user_message is not None else user_message)
 
         def _combined_stream(delta: str) -> None:
