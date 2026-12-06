@@ -90,6 +90,12 @@ _SCOPED_PROVIDER_REGISTRARS: tuple[tuple[str, str, str, str, str, str, dict[str,
      "``delegation.backend``. It decides each ``delegate_task`` task's route (model/provider or a Hermes "
      "profile) and may add per-task schema parameters; core keeps the subagent lifecycle.",
      {"normalize": "lower"}),
+    ("register_agent_backend", "agent_backend", "agent.agent_backend_registry",
+     "agent.agent_backend:AgentBackend", "agent backend",
+     "Register an :class:`agent.agent_backend.AgentBackend`; ``provider.name`` is matched by "
+     "``agent.backend`` (or ``HERMES_AGENT_BACKEND``). It executes a conversation turn in place of "
+     "the built-in LLM + tool-calling loop while core keeps leases, scopes, and persistence.",
+     {"normalize": "lower"}),
 )
 
 _NAME_NORMALIZERS: dict[Optional[str], Optional[Callable[[str], str]]] = {

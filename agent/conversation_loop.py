@@ -1625,15 +1625,21 @@ def _finalize_from_state(agent: Any, s: _LoopState) -> dict[str, Any]:
     })
 
 
-def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optional[dict[str, Any]]:
+def _turn_without_loop(
+    agent: Any, s: _LoopState, block_message: str, *, stream_callback: Optional[Any] = None,
+) -> Optional[dict[str, Any]]:
     """The turn's result when it never enters the generic loop, else None. A ``pre_llm_call``
     veto finalizes with no inference request (the block message closes the transcript pair);
     the opt-in codex app-server runtime runs the whole turn in its subprocess
-    (agent/transports/codex_app_server_session.py)."""
+    (agent/transports/codex_app_server_session.py); a configured ``AgentBackend`` plugin
+    (``agent.backend``) replaces the built-in loop."""
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
-    return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
+    if agent.api_mode == "codex_app_server":
+        return _codex_app_server_turn(agent, s)
+    from agent.agent_backend_registry import maybe_run_backend_turn
+    return maybe_run_backend_turn(agent, s, stream_callback=stream_callback)
 
 
 def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
@@ -1753,7 +1759,7 @@ def _run_conversation_turn(
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
-    if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
+    if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message, stream_callback=stream_callback)) is not None:
         return early_result
 
     _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
