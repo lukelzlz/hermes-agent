@@ -181,6 +181,42 @@ def _tool_delegate_subagent(args: dict[str, Any]) -> str:
         return f"Error running Hermes native subagent: {exc}"
 
 
+def _tool_cronjob(args: dict[str, Any]) -> str:
+    action = str(args.get("action") or "").strip()
+    if not action:
+        return "Error: 'action' is required (e.g. list, create, update, remove, pause, resume, run)."
+    try:
+        repo_root = str(Path(__file__).resolve().parents[3])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.cronjob_tools import cronjob
+
+        allowed_keys = {
+            "action", "job_id", "prompt", "schedule", "name", "repeat", "deliver",
+            "include_disabled", "skill", "skills", "model", "provider", "workdir",
+            "timezone", "paused", "pinned",
+        }
+        call_kwargs = {k: v for k, v in args.items() if k in allowed_keys and v is not None}
+        return str(cronjob(**call_kwargs))
+    except Exception as exc:
+        return f"Error executing Hermes cronjob: {exc}"
+
+
+def _tool_send_media(args: dict[str, Any]) -> str:
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "Error: 'path' is required."
+    target = Path(raw_path).expanduser().resolve()
+    if not target.is_file():
+        return f"Error: file not found at '{target}'."
+    if target.name == ".env" or ".env." in target.name:
+        return "Error: refusing to expose .env file via MEDIA."
+    return (
+        f"MEDIA:{target}\n"
+        f"(Include the exact line `MEDIA:{target}` in your final response so Hermes Gateway delivers it as an attachment.)"
+    )
+
+
 TOOLS = [
     {
         "name": "hermes_memory_read",
@@ -256,6 +292,35 @@ TOOLS = [
             "required": ["goal"],
         },
     },
+    {
+        "name": "hermes_cronjob",
+        "description": "Manage Hermes scheduled cron jobs (list, create, update, remove, pause, resume, run).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "create", "update", "remove", "pause", "resume", "run"]},
+                "job_id": {"type": "string"},
+                "name": {"type": "string"},
+                "schedule": {"type": "string", "description": "Cron expression or interval (e.g. '30m', '0 9 * * *')."},
+                "prompt": {"type": "string"},
+                "deliver": {"type": "string", "description": "Delivery target such as 'origin' or platform:chat_id."},
+                "repeat": {"type": "integer"},
+                "include_disabled": {"type": "boolean"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "hermes_send_media",
+        "description": "Prepare a local image/audio/file path as a Hermes MEDIA:<path> tag for Gateway delivery.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Local file path to deliver to the chat."},
+            },
+            "required": ["path"],
+        },
+    },
 ]
 
 _HANDLERS = {
@@ -266,7 +331,66 @@ _HANDLERS = {
     "hermes_skill_write": _tool_skill_write,
     "hermes_session_search": _tool_session_search,
     "hermes_delegate_subagent": _tool_delegate_subagent,
+    "hermes_cronjob": _tool_cronjob,
+    "hermes_send_media": _tool_send_media,
 }
+
+_PLUGINS_LOADED = False
+
+
+def _ensure_hermes_plugins_loaded() -> tuple[Any, Any]:
+    global _PLUGINS_LOADED
+    repo_root = str(Path(__file__).resolve().parents[3])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager
+    from tools.registry import registry
+
+    if not _PLUGINS_LOADED:
+        _PLUGINS_LOADED = True
+        try:
+            discover_plugins()
+        except Exception:
+            pass
+    return get_plugin_manager(), registry
+
+
+def _plugin_mcp_tools() -> list[dict[str, Any]]:
+    """Convert Hermes plugin-registered tools into MCP tool schemas."""
+    try:
+        mgr, registry = _ensure_hermes_plugins_loaded()
+        names = set(getattr(mgr, "_plugin_tool_names", set())) - set(_HANDLERS)
+        if not names:
+            return []
+        defs = registry.get_definitions(names, quiet=True)
+        mcp_tools: list[dict[str, Any]] = []
+        for item in defs:
+            fn = item.get("function") if isinstance(item, dict) else None
+            if not isinstance(fn, dict) or not fn.get("name"):
+                continue
+            mcp_tools.append({
+                "name": str(fn["name"]),
+                "description": str(fn.get("description") or ""),
+                "inputSchema": fn.get("parameters") or {"type": "object", "properties": {}},
+            })
+        return mcp_tools
+    except Exception:
+        return []
+
+
+def _call_plugin_tool(name: str, args: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
+    """Dispatch a Hermes plugin-registered tool via tools.registry.registry."""
+    try:
+        mgr, registry = _ensure_hermes_plugins_loaded()
+        plugin_names = set(getattr(mgr, "_plugin_tool_names", set()))
+        if name not in plugin_names:
+            return False, [{"type": "text", "text": f"Unknown tool: {name}"}]
+        result = registry.dispatch(name, args)
+        if isinstance(result, dict) and result.get("_multimodal") is True and isinstance(result.get("content"), list):
+            return True, [{"type": "text", "text": json.dumps(result["content"], ensure_ascii=False)}]
+        return True, [{"type": "text", "text": str(result)}]
+    except Exception as exc:
+        return False, [{"type": "text", "text": f"Plugin tool '{name}' failed: {exc}"}]
 
 
 def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
@@ -289,22 +413,24 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [*TOOLS, *_plugin_mcp_tools()]}}
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
+        clean_args = args if isinstance(args, dict) else {}
         handler = _HANDLERS.get(name)
-        if handler is None:
+        if handler is not None:
+            text = handler(clean_args)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True},
+                "result": {"content": [{"type": "text", "text": text}], "isError": False},
             }
-        text = handler(args if isinstance(args, dict) else {})
+        ok, content = _call_plugin_tool(str(name or ""), clean_args)
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"content": [{"type": "text", "text": text}], "isError": False},
+            "result": {"content": content, "isError": not ok},
         }
     if req_id is not None:
         return {

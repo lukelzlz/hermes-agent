@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -173,7 +174,7 @@ class AgyAcpBackend(AgentBackend):
         client = self._get_client(client_cfg)
 
         hermes_home = Path(get_hermes_home())
-        cwd = str(resolve_agent_cwd(agent) or os.getcwd())
+        cwd = str(getattr(agent, "cwd", None) or resolve_agent_cwd() or os.getcwd())
         hermes_sid = str(getattr(agent, "session_id", None) or "")
         existing_acp_sid = _load_acp_session_id(hermes_home, hermes_sid)
         mcp_servers = _build_mcp_servers(hermes_home, client_cfg.enable_mcp_bridge)
@@ -189,6 +190,49 @@ class AgyAcpBackend(AgentBackend):
         def _is_interrupted() -> bool:
             return bool(getattr(agent, "_interrupt_requested", False))
 
+        tool_started: dict[str, tuple[str, dict[str, Any], float]] = {}
+
+        def _safe_cb(attr: str, *args: Any, **kwargs: Any) -> None:
+            cb = getattr(agent, attr, None)
+            if callable(cb):
+                try:
+                    cb(*args, **kwargs)
+                except Exception:
+                    logger.debug("%s raised in agy-acp tool bridge", attr, exc_info=True)
+
+        def _on_tool_event(phase: str, update: dict[str, Any]) -> None:
+            call_id = str(update.get("toolCallId") or update.get("id") or "")
+            name = str(update.get("title") or update.get("name") or update.get("kind") or "tool")
+            raw_input = update.get("rawInput")
+            args = raw_input if isinstance(raw_input, dict) else ({"input": raw_input} if raw_input is not None else {})
+            if phase == "started":
+                if call_id:
+                    tool_started[call_id] = (name, args, time.monotonic())
+                preview = str(update.get("title") or name)[:120]
+                _safe_cb("tool_progress_callback", "tool.started", name, preview, args)
+                _safe_cb("tool_start_callback", call_id or name, name, args)
+            elif phase == "updated":
+                status = str(update.get("status") or "").lower()
+                if status in ("completed", "failed", "error", "cancelled"):
+                    prior = tool_started.pop(call_id, None) if call_id else None
+                    resolved_name = prior[0] if prior else name
+                    resolved_args = prior[1] if prior else args
+                    duration = (time.monotonic() - prior[2]) if prior else None
+                    is_error = status in ("failed", "error")
+                    raw_out = update.get("rawOutput")
+                    result_text = json.dumps(raw_out, ensure_ascii=False) if isinstance(raw_out, (dict, list)) else str(raw_out or "")
+                    _safe_cb(
+                        "tool_progress_callback",
+                        "tool.completed",
+                        resolved_name,
+                        None,
+                        None,
+                        duration=duration,
+                        is_error=is_error,
+                        result=result_text,
+                    )
+                    _safe_cb("tool_complete_callback", call_id or resolved_name, resolved_name, resolved_args, result_text)
+
         loop_thread = get_loop_thread()
 
         async def _execute():
@@ -202,6 +246,7 @@ class AgyAcpBackend(AgentBackend):
                 session_id=acp_sid,
                 prompt_blocks=prompt_blocks,
                 stream_callback=_combined_stream,
+                tool_callback=_on_tool_event,
                 is_interrupted=_is_interrupted,
             )
 

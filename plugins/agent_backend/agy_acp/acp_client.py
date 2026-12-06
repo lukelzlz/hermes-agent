@@ -343,8 +343,20 @@ class AgyAcpClient:
                 handler["thoughts"].append(text)
         elif kind in ("tool_call", "toolcall"):
             handler["tool_calls"].append(update)
+            tcb = handler.get("tool_callback")
+            if callable(tcb):
+                try:
+                    tcb("started", update)
+                except Exception:
+                    logger.debug("tool_callback raised on tool_call", exc_info=True)
         elif kind in ("tool_call_update", "toolcallupdate"):
             handler["tool_calls"].append(update)
+            tcb = handler.get("tool_callback")
+            if callable(tcb):
+                try:
+                    tcb("updated", update)
+                except Exception:
+                    logger.debug("tool_callback raised on tool_call_update", exc_info=True)
 
     async def create_or_resume_session(
         self,
@@ -392,6 +404,7 @@ class AgyAcpClient:
         session_id: str,
         prompt_blocks: list[dict[str, Any]],
         stream_callback: Optional[Callable[[str], Any]] = None,
+        tool_callback: Optional[Callable[[str, dict[str, Any]], Any]] = None,
         permission_callback: Optional[Callable[[dict[str, Any]], bool]] = None,
         is_interrupted: Optional[Callable[[], bool]] = None,
     ) -> AcpTurnResult:
@@ -400,6 +413,7 @@ class AgyAcpClient:
             "thoughts": [],
             "tool_calls": [],
             "stream_callback": stream_callback,
+            "tool_callback": tool_callback,
             "permission_callback": permission_callback,
         }
         self._turn_handlers[session_id] = state
