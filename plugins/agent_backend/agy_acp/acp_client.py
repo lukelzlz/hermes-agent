@@ -27,6 +27,8 @@ class AcpClientConfig:
     turn_timeout: float = 600.0
     init_timeout: float = 20.0
     enable_mcp_bridge: bool = True
+    thought_level: str = ""
+    model: str = ""
 
     def build_argv(self) -> list[str]:
         argv = [self.command, *self.args]
@@ -367,6 +369,7 @@ class AgyAcpClient:
         resume_session_id: Optional[str] = None,
     ) -> str:
         await self.ensure_started()
+        sid: Optional[str] = None
         if resume_session_id:
             try:
                 res = await self.request(
@@ -378,25 +381,48 @@ class AgyAcpClient:
                     },
                     timeout=self.config.init_timeout,
                 )
-                return str(res.get("sessionId") or resume_session_id)
+                sid = str(res.get("sessionId") or resume_session_id)
             except Exception as exc:
                 logger.info("session/resume failed for %s (%s); creating new session", resume_session_id, exc)
 
-        params: dict[str, Any] = {
-            "cwd": cwd,
-            "mcpServers": mcp_servers or [],
-        }
-        if system_prompt_append:
-            params["_meta"] = {
-                "antigravity": {
-                    "systemPrompt": {"append": system_prompt_append},
-                }
-            }
-        res = await self.request("session/new", params, timeout=self.config.init_timeout)
-        sid = str(res.get("sessionId") or "")
         if not sid:
-            raise RuntimeError(f"agy acp session/new did not return sessionId: {res}")
+            params: dict[str, Any] = {
+                "cwd": cwd,
+                "mcpServers": mcp_servers or [],
+            }
+            if system_prompt_append:
+                params["_meta"] = {
+                    "antigravity": {
+                        "systemPrompt": {"append": system_prompt_append},
+                    }
+                }
+            res = await self.request("session/new", params, timeout=self.config.init_timeout)
+            sid = str(res.get("sessionId") or "")
+            if not sid:
+                raise RuntimeError(f"agy acp session/new did not return sessionId: {res}")
+
+        await self._apply_session_config(sid)
         return sid
+
+    async def _apply_session_config(self, session_id: str) -> None:
+        if self.config.model:
+            try:
+                await self.request(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "model", "value": self.config.model},
+                    timeout=self.config.init_timeout,
+                )
+            except Exception as exc:
+                logger.debug("Failed to set ACP model=%s: %s", self.config.model, exc)
+        if self.config.thought_level:
+            try:
+                await self.request(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "thought_level", "value": self.config.thought_level},
+                    timeout=self.config.init_timeout,
+                )
+            except Exception as exc:
+                logger.debug("Failed to set ACP thought_level=%s: %s", self.config.thought_level, exc)
 
     async def run_prompt(
         self,

@@ -148,6 +148,8 @@ class AgyAcpBackend(AgentBackend):
         )
         turn_timeout = float(settings.get("turn_timeout", 600.0))
         enable_mcp_bridge = bool(settings.get("enable_mcp_bridge", True))
+        thought_level = str(settings.get("thought_level") or "")
+        model = str(settings.get("model") or "")
         return AcpClientConfig(
             command=command,
             args=args,
@@ -158,6 +160,8 @@ class AgyAcpBackend(AgentBackend):
             extra_env=extra_env,
             turn_timeout=turn_timeout,
             enable_mcp_bridge=enable_mcp_bridge,
+            thought_level=thought_level,
+            model=model,
         )
 
     def _get_client(self, cfg: AcpClientConfig) -> AgyAcpClient:
