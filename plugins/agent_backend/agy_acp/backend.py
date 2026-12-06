@@ -277,6 +277,7 @@ class AgyAcpBackend(AgentBackend):
         turn_id: Any = None,
         config: Optional[Mapping[str, Any]] = None,
         memory_context: str = "",
+        plugin_user_context: str = "",
     ) -> Optional[dict[str, Any]]:
         settings = self.settings(config or {})
         client_cfg = self._build_client_config(settings)
@@ -374,9 +375,11 @@ class AgyAcpBackend(AgentBackend):
                 and (not existing_acp_sid or acp_sid != existing_acp_sid)
             ):
                 prefix_parts.append(f"<hermes_system_context>\n{slim_context}\n</hermes_system_context>")
-            # Per-turn dynamic memory recall (e.g. Holographic prefetch)
+            # Per-turn dynamic memory recall (e.g. Holographic prefetch) & pre_llm_call plugin context (e.g. cross-session-watch)
             if memory_context.strip():
                 prefix_parts.append(f"<memory_context>\n{memory_context.strip()}\n</memory_context>")
+            if plugin_user_context.strip():
+                prefix_parts.append(f"<plugin_context>\n{plugin_user_context.strip()}\n</plugin_context>")
             if prefix_parts:
                 blocks = [{"type": "text", "text": "\n\n".join(prefix_parts) + "\n\n"}, *blocks]
             return await client.run_prompt(

@@ -166,4 +166,5 @@ def maybe_run_backend_turn(
         turn_id=getattr(loop_state, "turn_id", None),
         config=cfg,
         memory_context=str(getattr(loop_state, "_ext_prefetch_cache", "") or ""),
+        plugin_user_context=str(getattr(loop_state, "_plugin_user_context", "") or ""),
     )
