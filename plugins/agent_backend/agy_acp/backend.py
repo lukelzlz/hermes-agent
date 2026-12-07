@@ -790,6 +790,8 @@ class AgyAcpBackend(AgentBackend):
                 prefix_parts.append(f"<plugin_context>\n{plugin_user_context.strip()}\n</plugin_context>")
             if prefix_parts:
                 blocks = [{"type": "text", "text": "\n\n".join(prefix_parts) + "\n\n"}, *blocks]
+            if acp_sid and hermes_sid:
+                _save_acp_session_id(hermes_home, hermes_sid, acp_sid)
             return await client.run_prompt(
                 session_id=acp_sid,
                 prompt_blocks=blocks,
