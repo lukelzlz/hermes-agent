@@ -374,9 +374,17 @@ class AgyAcpClient:
         system_prompt_append: str = "",
         mcp_servers: Optional[list[dict[str, Any]]] = None,
         resume_session_id: Optional[str] = None,
+        meta_out: Optional[dict[str, Any]] = None,
     ) -> str:
+        """Return an ACP session id, resuming ``resume_session_id`` when possible.
+
+        A failed resume silently falls back to ``session/new``; callers that
+        persist the returned id (delegate wake) need to know which happened, so
+        pass ``meta_out`` and read ``meta_out["resumed"]`` afterwards.
+        """
         await self.ensure_started()
         sid: Optional[str] = None
+        resumed = False
         if resume_session_id:
             try:
                 res = await self.request(
@@ -389,8 +397,13 @@ class AgyAcpClient:
                     timeout=self.config.init_timeout,
                 )
                 sid = str(res.get("sessionId") or resume_session_id)
+                resumed = True
             except Exception as exc:
                 logger.info("session/resume failed for %s (%s); creating new session", resume_session_id, exc)
+
+        if meta_out is not None:
+            meta_out["resumed"] = resumed
+            meta_out["requested_session_id"] = resume_session_id or ""
 
         if not sid:
             params: dict[str, Any] = {

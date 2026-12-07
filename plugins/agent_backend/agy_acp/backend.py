@@ -553,11 +553,14 @@ def _dispatch_delegate_wake(
             )
             return "deferred"
         try:
+            resume_meta: dict[str, Any] = {}
+
             async def _wake() -> Any:
                 sid = await client.create_or_resume_session(
                     cwd=cwd,
                     mcp_servers=mcp_servers,
                     resume_session_id=acp_sid,
+                    meta_out=resume_meta,
                 )
                 return await client.run_prompt(session_id=sid, prompt_blocks=prompt_blocks)
 
@@ -578,14 +581,27 @@ def _dispatch_delegate_wake(
                 task, raw_text=raw_text, target=target, deliver=deliver_fn, error=f"wake turn: {exc}"
             )
 
-    # ``create_or_resume_session`` may hand back a different ACP id (fresh
-    # session, or agy rotated it): keep the Hermes -> ACP map current so the
-    # next wake resumes the conversation the user actually continued.
-    if hermes_sid and getattr(turn, "session_id", None):
-        try:
-            _save_acp_session_id(Path(get_hermes_home()), hermes_sid, str(turn.session_id))
-        except Exception:
-            logger.debug("failed to persist ACP session id after wake", exc_info=True)
+    # ``create_or_resume_session`` falls back to a brand-new ACP session when
+    # ``session/resume`` fails, and that session never received
+    # ``<hermes_system_context>``.  Writing its id into the map would make the
+    # next ``run_turn`` resume it as if it were the mapped conversation, so the
+    # system prompt/permissions block would never be injected again.  Only a
+    # resume that actually continued the session (agy may still rotate the id)
+    # is safe to persist.
+    turn_sid = str(getattr(turn, "session_id", "") or "")
+    if hermes_sid and turn_sid:
+        if resume_meta.get("resumed"):
+            try:
+                _save_acp_session_id(Path(get_hermes_home()), hermes_sid, turn_sid)
+            except Exception:
+                logger.debug("failed to persist ACP session id after wake", exc_info=True)
+        elif turn_sid != acp_sid:
+            logger.info(
+                "delegate wake opened a new ACP session %s; keeping %s mapped so the "
+                "next turn still injects <hermes_system_context>",
+                turn_sid,
+                acp_sid,
+            )
 
     final_text = str(getattr(turn, "final_response", "") or "").strip()
     turn_error = getattr(turn, "error", None)
@@ -646,16 +662,31 @@ def _wake_watcher_enabled() -> bool:
     )
 
 
-def _wake_backend_active() -> bool:
-    """True inside a gateway process that has ``agy-acp`` configured.
+def _gateway_process_active() -> bool:
+    """True only inside *this* process's gateway runner.
 
-    The watcher claims tasks before waking agy; a short-lived ``hermes`` CLI
-    process merely discovering plugins must not claim one and then exit, or the
-    task sits in ``in_progress`` until :data:`delegate_tasks.WAKE_STALE_SECONDS`
-    expires.  ``gateway/run.py`` sets ``_HERMES_GATEWAY=1`` before plugin
-    discovery, so the marker is a reliable boundary.
+    ``gateway/run.py`` exports ``_HERMES_GATEWAY=1`` into ``os.environ``, and
+    every child inherits it: terminal-tool shells, cron jobs, and a ``hermes``
+    CLI agent started from inside the gateway all see it.  A short-lived child
+    that merely discovered the plugins would start the watcher, claim a wake
+    task and exit, leaving that task ``in_progress`` until
+    :data:`delegate_tasks.WAKE_STALE_SECONDS` expires.
+
+    ``sys.modules`` membership is process-local and cannot be inherited, and
+    only the gateway imports ``gateway.run`` — the same signal
+    ``hermes_cli/cli_config_load.py`` uses.  ``python -m gateway.run`` runs the
+    file as ``__main__`` instead, hence the second check.  Kept as a function
+    (rather than an inline check) so tests can monkeypatch it.
     """
-    if os.environ.get("_HERMES_GATEWAY") != "1":
+    if "gateway.run" in sys.modules:
+        return True
+    main_file = str(getattr(sys.modules.get("__main__"), "__file__", "") or "")
+    return main_file.endswith(os.path.join("gateway", "run.py"))
+
+
+def _wake_backend_active() -> bool:
+    """True inside a gateway process that has ``agy-acp`` configured."""
+    if not _gateway_process_active():
         return False
     try:
         from agent.agent_backend_registry import configured_backend
@@ -689,6 +720,19 @@ def _start_delegate_wake_watcher() -> bool:
         return True
 
 
+def _maybe_start_wake_watcher() -> bool:
+    """Start the watcher only where it is safe to own a wake task.
+
+    Both the plugin-registration path (:meth:`AgyAcpBackend.__init__`) and the
+    per-turn path (:meth:`AgyAcpBackend.run_turn`) go through this one gate, so
+    neither a CLI child (inherited ``_HERMES_GATEWAY``) nor a process that simply
+    discovered the plugin can claim a wake it cannot finish.
+    """
+    if not _wake_backend_active():
+        return False
+    return _start_delegate_wake_watcher()
+
+
 def _stop_delegate_wake_watcher(*, join_timeout: float = 5.0) -> None:
     """Stop the watcher thread (tests / reload).  Safe to call when not running."""
     global _WAKE_THREAD
@@ -707,10 +751,10 @@ class AgyAcpBackend(AgentBackend):
         # Plugin registration happens during gateway startup, so this is the
         # earliest point where the process can notice finished delegate tasks
         # left behind by a previous gateway run.  Only start it when this
-        # backend is actually selected, so a native-backend process that merely
-        # discovered all bundled plugins never spawns a watcher.
-        if _wake_backend_active():
-            _start_delegate_wake_watcher()
+        # backend is actually selected in the gateway process itself, so neither
+        # a native-backend process that merely discovered all bundled plugins nor
+        # a short-lived child (which inherits ``_HERMES_GATEWAY``) spawns one.
+        _maybe_start_wake_watcher()
 
     @property
     def name(self) -> str:
@@ -796,7 +840,9 @@ class AgyAcpBackend(AgentBackend):
 
         global _LAST_CLIENT_CFG
         _LAST_CLIENT_CFG = client_cfg
-        _start_delegate_wake_watcher()
+        # Same gate as ``__init__``: a CLI turn must not spawn a watcher that
+        # would claim wakes and die with this short-lived process.
+        _maybe_start_wake_watcher()
 
         hermes_home = Path(get_hermes_home())
         cwd = str(

@@ -958,19 +958,44 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
+def _serialize_frame(resp: Any) -> str | None:
+    """Serialise one JSON-RPC frame into a line a UTF-8 pipe can always accept.
+
+    ``json.dumps(..., ensure_ascii=False)`` happily emits an unpaired surrogate
+    that a handler returned (truncated UTF-8 decoded with ``surrogateescape``,
+    sliced emoji, ...).  The string serialises fine but ``write()`` raises
+    ``UnicodeEncodeError``, the response Future swallows it, and ``agy`` waits
+    for an answer that never comes.  Retry escaped (``ensure_ascii=True``), which
+    is always encodable; ``None`` means nothing could be produced.
+    """
+    for ensure_ascii in (False, True):
+        try:
+            line = json.dumps(resp, ensure_ascii=ensure_ascii, default=str)
+            line.encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            continue
+        return line
+    return None
+
+
 def _dispatch(req: Any, mcp_out: Any, write_lock: threading.Lock | None = None) -> None:
     """Handle one request and write its response.
 
     A tool handler that raises must still produce a JSON-RPC error reply: the
     response Future would otherwise swallow the exception and ``agy`` would sit
-    on a call that never answers until its turn timeout.
+    on a call that never answers until its turn timeout.  Serialisation and the
+    pipe write are inside the same guard for the same reason — an unserialisable
+    or unencodable response must turn into a JSON-RPC error, not silence.
+    Notifications (``id`` is null) get no reply at all, not even on error.
     """
+    req_id = req.get("id") if isinstance(req, dict) else None
+    req_method = req.get("method") if isinstance(req, dict) else None
     try:
         resp = _handle_request(req)
     except Exception:
-        req_method = req.get("method") if isinstance(req, dict) else None
-        req_id = req.get("id") if isinstance(req, dict) else None
         logger.exception("hermes-bridge: unhandled error while handling %r", req_method)
+        if req_id is None:
+            return
         resp = {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -978,14 +1003,33 @@ def _dispatch(req: Any, mcp_out: Any, write_lock: threading.Lock | None = None) 
         }
     if resp is None:
         return
-    line_out = json.dumps(resp, ensure_ascii=False) + "\n"
-    if write_lock is not None:
-        with write_lock:
+    if req_id is None:
+        # JSON-RPC: a notification never gets a reply, even when a handler (or
+        # ``tools/call`` on a notification) produced something to say.
+        return
+    line = _serialize_frame(resp)
+    if line is None:
+        logger.error("hermes-bridge: response for %r could not be serialised", req_method)
+        line = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": "Unable to serialise response"},
+            }
+        )
+    line_out = line + "\n"
+    try:
+        if write_lock is not None:
+            with write_lock:
+                mcp_out.write(line_out)
+                mcp_out.flush()
+        else:
             mcp_out.write(line_out)
             mcp_out.flush()
-    else:
-        mcp_out.write(line_out)
-        mcp_out.flush()
+    except Exception:
+        # The stream is gone (agy closed it, broken pipe): log instead of letting
+        # the Future swallow it and hang the turn.
+        logger.exception("hermes-bridge: failed to write a response to stdout")
 
 
 def main() -> None:

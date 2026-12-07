@@ -16,6 +16,28 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_wake_watcher_leak(monkeypatch):
+    """Stop the delegate-wake watcher around every test.
+
+    A watcher left running by one test scans the task store of the next one
+    (``HERMES_HOME`` is monkeypatched per test) and would make unrelated tests
+    flaky.  ``gateway.run`` is also removed from ``sys.modules`` so the process
+    looks like a non-gateway by default: in a full-suite run it may already be
+    imported, and a test that merely builds the backend would then start a
+    watcher on the *real* ``HERMES_HOME``.  Tests that need the gateway opt in
+    explicitly with ``monkeypatch.setitem``.
+    """
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+
+    agy_backend._stop_delegate_wake_watcher()
+    monkeypatch.delitem(sys.modules, "gateway.run", raising=False)
+    try:
+        yield
+    finally:
+        agy_backend._stop_delegate_wake_watcher()
+
+
 def test_agent_backend_registry_loads_bundled_agy_acp(monkeypatch):
     from agent.agent_backend_registry import configured_backend, get_active_backend
 
@@ -30,58 +52,81 @@ def test_agent_backend_registry_loads_bundled_agy_acp(monkeypatch):
     assert backend.name == "agy-acp"
 
 
-def test_hermes_mcp_server_memory_and_skills_roundtrip(tmp_path):
-    env = os.environ.copy()
-    env["HERMES_HOME"] = str(tmp_path)
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "hermes_memory_update", "arguments": {"action": "add", "target": "memory", "content": "Prefer uv over pip"}},
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "hermes_memory_read", "arguments": {"target": "memory"}},
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {"name": "hermes_skill_write", "arguments": {"name": "deploy-app", "content": "---\nname: deploy-app\ndescription: Deploy helper\n---\nRun deploy"}},
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {"name": "hermes_skills_list", "arguments": {}},
-        },
-    ]
-    payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+def _mcp_session(env: dict, requests: list[dict]) -> dict:
+    """Run one stdio MCP session and index the replies by JSON-RPC id.
+
+    The bridge dispatches from an 8-worker pool, so replies arrive in completion
+    order; a test that reads by position is chasing a race.
+    """
     proc = subprocess.run(
         [sys.executable, "-m", "plugins.agent_backend.agy_acp.hermes_mcp_server"],
-        input=payload,
+        input="\n".join(json.dumps(r) for r in requests) + "\n",
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=15,
         check=True,
     )
     responses = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-    assert len(responses) == 6
-    tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
+    return {resp["id"]: resp for resp in responses}
+
+
+def test_hermes_mcp_server_memory_and_skills_roundtrip(tmp_path):
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(tmp_path)
+    # Writes and the reads that must observe them run in *separate* sessions:
+    # inside one session the handlers run concurrently, so a read can beat its
+    # own write (and always did once the dispatch pool was added).
+    writes = _mcp_session(
+        env,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "hermes_memory_update", "arguments": {"action": "add", "target": "memory", "content": "Prefer uv over pip"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "hermes_skill_write", "arguments": {"name": "deploy-app", "content": "---\nname: deploy-app\ndescription: Deploy helper\n---\nRun deploy"}},
+            },
+        ],
+    )
+    assert set(writes) == {1, 2, 3, 5}, "the notification must not be answered"
+    tool_names = {t["name"] for t in writes[2]["result"]["tools"]}
     assert {
         "hermes_memory_read", "hermes_memory_update", "hermes_skills_list",
         "hermes_skill_write", "hermes_session_search", "hermes_delegate_subagent",
         "hermes_delegate_status", "hermes_cronjob", "hermes_send_media",
     } <= tool_names
-    assert "Prefer uv over pip" in responses[3]["result"]["content"][0]["text"]
-    assert "deploy-app: Deploy helper" in responses[5]["result"]["content"][0]["text"]
+    assert writes[3]["result"]["isError"] is False
+    assert writes[5]["result"]["isError"] is False
+
+    reads = _mcp_session(
+        env,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "hermes_memory_read", "arguments": {"target": "memory"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "hermes_skills_list", "arguments": {}},
+            },
+        ],
+    )
+    assert "Prefer uv over pip" in reads[4]["result"]["content"][0]["text"]
+    assert "deploy-app: Deploy helper" in reads[6]["result"]["content"][0]["text"]
 
     # Test hermes_send_media & .env guard
     sample = tmp_path / "chart.png"
@@ -102,8 +147,9 @@ def test_hermes_mcp_server_memory_and_skills_roundtrip(tmp_path):
         check=True,
     )
     media_resps = [json.loads(line) for line in proc2.stdout.strip().splitlines() if line.strip()]
-    assert f"MEDIA:{sample.resolve()}" in media_resps[0]["result"]["content"][0]["text"]
-    assert "refusing to expose .env" in media_resps[1]["result"]["content"][0]["text"]
+    media_by_id = {resp["id"]: resp for resp in media_resps}
+    assert f"MEDIA:{sample.resolve()}" in media_by_id[10]["result"]["content"][0]["text"]
+    assert "refusing to expose .env" in media_by_id[11]["result"]["content"][0]["text"]
 
 
 def test_agy_acp_client_with_mock_acp_subprocess(tmp_path):
@@ -674,6 +720,87 @@ def test_mcp_dispatch_still_writes_normal_responses():
     assert out2.getvalue() == ""
 
 
+def test_mcp_dispatch_survives_a_lone_surrogate_in_the_result(monkeypatch):
+    """P2: an unpaired surrogate must not swallow the response.
+
+    ``json.dumps(..., ensure_ascii=False)`` happily emits the raw surrogate;
+    the following UTF-8 pipe write then raises ``UnicodeEncodeError`` inside the
+    pool's Future, where it used to disappear — agy waited for an answer that
+    never came.  The frame must stay encodable and still answer the request.
+    """
+    from plugins.agent_backend.agy_acp import hermes_mcp_server as mcp
+
+    monkeypatch.setitem(mcp._HANDLERS, "hermes_surrogate", lambda args: "cut \ud800 here")
+    out = io.StringIO()
+    mcp._dispatch(
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {"name": "hermes_surrogate", "arguments": {}},
+        },
+        out,
+    )
+
+    payload = out.getvalue()
+    payload.encode("utf-8")  # exactly what the real strict stdout pipe does
+    resp = json.loads(payload)
+    assert resp["id"] == 21
+    assert resp["result"]["isError"] is False
+    assert "cut" in resp["result"]["content"][0]["text"]
+
+
+def test_mcp_dispatch_does_not_answer_notifications(monkeypatch, caplog):
+    """A notification (id is null) gets no reply, not even an error packet."""
+    from plugins.agent_backend.agy_acp import hermes_mcp_server as mcp
+
+    def _boom(args):
+        raise RuntimeError("handler exploded")
+
+    monkeypatch.setitem(mcp._HANDLERS, "hermes_boom_note", _boom)
+    monkeypatch.setitem(mcp._HANDLERS, "hermes_ok_note", lambda args: "fine")
+
+    for name in ("hermes_boom_note", "hermes_ok_note"):
+        out = io.StringIO()
+        with caplog.at_level(logging.ERROR, logger=mcp.__name__):
+            mcp._dispatch(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {}},
+                },
+                out,
+            )
+        assert out.getvalue() == ""
+
+
+def test_mcp_dispatch_logs_a_broken_pipe_instead_of_raising():
+    """A dead stdout must be logged, not raised into the swallowing Future."""
+    from plugins.agent_backend.agy_acp import hermes_mcp_server as mcp
+
+    class _BrokenPipe(io.StringIO):
+        def write(self, s):
+            raise BrokenPipeError("agy closed the pipe")
+
+        def flush(self):
+            raise BrokenPipeError("agy closed the pipe")
+
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Collect()
+    mcp.logger.addHandler(handler)
+    try:
+        mcp._dispatch({"jsonrpc": "2.0", "id": 5, "method": "ping"}, _BrokenPipe())
+    finally:
+        mcp.logger.removeHandler(handler)
+
+    assert any(r.levelno == logging.ERROR and "failed to write" in r.getMessage() for r in records)
+
+
 # ---------------------------------------------------------------------------
 # wake delivery: clearing stale fields, session locks, startup watcher
 # ---------------------------------------------------------------------------
@@ -753,25 +880,46 @@ def test_wake_retry_then_success_clears_stale_wake_error(monkeypatch, tmp_path):
 
 
 def test_session_guard_does_not_block_sessions_without_id():
-    """No session id must not funnel every turn through one global lock."""
+    """No session id must not funnel every turn through one global lock.
+
+    A ``Barrier`` alone is a false positive here: on timeout it *breaks*, so the
+    worker that was blocked on the (old, global) lock enters afterwards, still
+    appends ``True`` and the assertion sees ``[True, True]``.  Instead each
+    worker announces entry and waits for the other with a short timeout; a
+    shared lock makes that wait expire, which both records an exception and
+    stretches the wall clock past the block time.
+    """
     from plugins.agent_backend.agy_acp import backend as agy_backend
 
-    entered = threading.Barrier(2, timeout=5)
-    results: list[bool] = []
+    block_seconds = 2.0
+    first_in = threading.Event()
+    second_in = threading.Event()
+    errors: list[BaseException] = []
 
-    def _worker():
-        with agy_backend._session_turn_guard("") as acquired:
-            results.append(acquired)
-            entered.wait(timeout=5)
+    def _worker(own: threading.Event, other: threading.Event) -> None:
+        try:
+            with agy_backend._session_turn_guard("") as acquired:
+                assert acquired is True
+                own.set()
+                if not other.wait(timeout=block_seconds):
+                    raise AssertionError("the other worker never entered the guard")
+        except BaseException as exc:  # thread exceptions are otherwise invisible
+            errors.append(exc)
 
-    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(2)]
+    threads = [
+        threading.Thread(target=_worker, args=(first_in, second_in), daemon=True),
+        threading.Thread(target=_worker, args=(second_in, first_in), daemon=True),
+    ]
+    started = time.monotonic()
     for t in threads:
         t.start()
     for t in threads:
-        t.join(5)
+        t.join(block_seconds + 5)
+    elapsed = time.monotonic() - started
 
-    # If both had shared one lock, the barrier would time out in the first one.
-    assert results == [True, True]
+    assert errors == [], f"workers without a session id serialised: {errors!r}"
+    assert first_in.is_set() and second_in.is_set()
+    assert elapsed < block_seconds, f"turns without a session id took {elapsed:.2f}s"
     assert not agy_backend._SESSION_LOCKS
 
 
@@ -839,7 +987,7 @@ def test_wake_watcher_starts_at_backend_init_and_picks_up_pending(monkeypatch, t
     )
     monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
     monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "1")
-    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    monkeypatch.setattr(agy_backend, "_gateway_process_active", lambda: True)
     monkeypatch.setattr(agy_backend, "_WAKE_INTERVAL_SECONDS", 0.05)
 
     try:
@@ -865,7 +1013,7 @@ def test_wake_watcher_respects_disable_env(monkeypatch, tmp_path):
     agy_backend._stop_delegate_wake_watcher()
     monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
     monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "0")
-    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    monkeypatch.setattr(agy_backend, "_gateway_process_active", lambda: True)
     try:
         AgyAcpBackend()
         assert agy_backend._WAKE_THREAD is None
@@ -873,8 +1021,33 @@ def test_wake_watcher_respects_disable_env(monkeypatch, tmp_path):
         agy_backend._stop_delegate_wake_watcher()
 
 
-def test_wake_watcher_does_not_start_outside_the_gateway(monkeypatch, tmp_path):
-    """A one-off CLI process must not claim a wake and die mid-flight."""
+def test_wake_watcher_ignores_inherited_gateway_env(monkeypatch, tmp_path):
+    """P1: ``_HERMES_GATEWAY=1`` is inherited by child processes.
+
+    A CLI agent the gateway spawns sees the variable in ``os.environ``; if that
+    alone started the watcher, the child would claim a wake task and die with it.
+    Only the in-process ``gateway.run`` marker may count.
+    """
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
+
+    agy_backend._stop_delegate_wake_watcher()
+    monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
+    monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "1")
+    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    # no gateway.run in this process: this is a child, not the gateway
+    monkeypatch.delitem(sys.modules, "gateway.run", raising=False)
+    try:
+        assert agy_backend._gateway_process_active() is False
+        assert agy_backend._wake_backend_active() is False
+        AgyAcpBackend()
+        assert agy_backend._WAKE_THREAD is None
+    finally:
+        agy_backend._stop_delegate_wake_watcher()
+
+
+def test_wake_watcher_starts_from_the_in_process_gateway_marker(monkeypatch, tmp_path):
+    """The inverse: ``gateway.run`` imported (real gateway) is the signal."""
     from plugins.agent_backend.agy_acp import backend as agy_backend
     from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
 
@@ -882,11 +1055,70 @@ def test_wake_watcher_does_not_start_outside_the_gateway(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
     monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "1")
     monkeypatch.delenv("_HERMES_GATEWAY", raising=False)
+    monkeypatch.setitem(sys.modules, "gateway.run", SimpleNamespace(__name__="gateway.run"))
     try:
         AgyAcpBackend()
-        assert agy_backend._WAKE_THREAD is None
+        assert agy_backend._WAKE_THREAD is not None
+        assert agy_backend._WAKE_THREAD.is_alive()
     finally:
         agy_backend._stop_delegate_wake_watcher()
+
+
+def test_gateway_marker_accepts_module_style_launch(monkeypatch):
+    """``python -m gateway.run`` executes that file as ``__main__``."""
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+
+    monkeypatch.delitem(sys.modules, "gateway.run", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__="/opt/hermes/gateway/run.py")
+    )
+    assert agy_backend._gateway_process_active() is True
+
+    monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__file__="/usr/bin/hermes"))
+    assert agy_backend._gateway_process_active() is False
+
+
+def test_run_turn_starts_the_watcher_through_the_same_gate(monkeypatch):
+    """P1: ``run_turn`` must not bypass the gateway predicate any more."""
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
+
+    calls: list[str] = []
+
+    class _StopTurn(RuntimeError):
+        pass
+
+    def _gate() -> bool:
+        calls.append("gate")
+        if len(calls) == 1:  # __init__ path: let construction finish
+            return False
+        raise _StopTurn  # run_turn path: stop before the real ACP call
+
+    monkeypatch.setattr(agy_backend, "_maybe_start_wake_watcher", _gate)
+    monkeypatch.setattr(AgyAcpBackend, "_get_client", lambda self, cfg: SimpleNamespace())
+
+    agent = SimpleNamespace(session_id="s-cli", platform="cli")
+    with pytest.raises(_StopTurn):
+        AgyAcpBackend().run_turn(
+            agent,
+            user_message="hi",
+            original_user_message="hi",
+            system_message="sys",
+            messages=[],
+            effective_task_id="t-1",
+        )
+    assert calls == ["gate", "gate"], "run_turn must go through the shared watcher gate"
+
+
+def test_maybe_start_wake_watcher_does_nothing_outside_the_gateway(monkeypatch):
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+
+    started: list[bool] = []
+    monkeypatch.setattr(agy_backend, "_gateway_process_active", lambda: False)
+    monkeypatch.setattr(agy_backend, "_start_delegate_wake_watcher", lambda: started.append(True) or True)
+
+    assert agy_backend._maybe_start_wake_watcher() is False
+    assert started == []
 
 
 def test_cli_wake_without_deliver_target_is_logged_and_visible(monkeypatch, tmp_path, caplog):
@@ -919,8 +1151,8 @@ def test_cli_wake_without_deliver_target_is_logged_and_visible(monkeypatch, tmp_
     assert "no deliver target" in view["wake_error"]
 
 
-def test_wake_persists_resumed_acp_session_id(monkeypatch, tmp_path):
-    """The wake may re-open the ACP session under a new id; keep the map current."""
+def test_wake_persists_a_rotated_id_only_after_a_real_resume(monkeypatch, tmp_path):
+    """A resumed session may come back under a new id; that id is the conversation."""
     task = _finished_task(tmp_path, monkeypatch)
     from plugins.agent_backend.agy_acp import backend as agy_backend
     from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
@@ -930,7 +1162,9 @@ def test_wake_persists_resumed_acp_session_id(monkeypatch, tmp_path):
     class _Client:
         config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
 
-        async def create_or_resume_session(self, **_kw):
+        async def create_or_resume_session(self, *, meta_out=None, **_kw):
+            if meta_out is not None:
+                meta_out["resumed"] = True  # session/resume worked, agy rotated the id
             return "acp-new"
 
         async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
@@ -944,3 +1178,64 @@ def test_wake_persists_resumed_acp_session_id(monkeypatch, tmp_path):
     )
     assert outcome == "delivered"
     assert agy_backend._load_acp_session_id(tmp_path, "s-wake") == "acp-new"
+
+
+def test_wake_does_not_map_a_brand_new_session(monkeypatch, tmp_path):
+    """P2: ``session/resume`` failing opens a session without the system context.
+
+    Mapping that id would make the next ``run_turn`` resume it as if it were the
+    conversation, so ``<hermes_system_context>`` would never be injected again.
+    The old id must stay mapped.
+    """
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    agy_backend._save_acp_session_id(tmp_path, "s-wake", "acp-old")
+
+    class _Client:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, *, meta_out=None, **_kw):
+            if meta_out is not None:
+                meta_out["resumed"] = False  # resume failed -> session/new
+            return "acp-branched"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="branched answer")
+
+    outcome = agy_backend._dispatch_delegate_wake(
+        task,
+        get_client=lambda: _Client(),
+        deliver=lambda target, text: (True, ""),
+        acp_session_lookup=lambda sid: "acp-old",
+    )
+    assert outcome == "delivered", "the answer still reaches the user"
+    mapped = agy_backend._load_acp_session_id(tmp_path, "s-wake")
+    assert mapped == "acp-old", "a session without the system context must not be mapped"
+
+
+def test_wake_without_resume_confirmation_keeps_the_old_mapping(monkeypatch, tmp_path):
+    """A client that does not report ``meta_out`` cannot claim a resume happened."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    agy_backend._save_acp_session_id(tmp_path, "s-wake", "acp-old")
+
+    class _Client:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            return "acp-unknown"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="fine")
+
+    agy_backend._dispatch_delegate_wake(
+        task,
+        get_client=lambda: _Client(),
+        deliver=lambda target, text: (True, ""),
+        acp_session_lookup=lambda sid: "acp-old",
+    )
+    assert agy_backend._load_acp_session_id(tmp_path, "s-wake") == "acp-old"
