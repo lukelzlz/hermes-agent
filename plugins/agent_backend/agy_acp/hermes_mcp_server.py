@@ -2,14 +2,100 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
-import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 
 PROTOCOL_VERSION = "2024-11-05"
+
+_MEMORY_MANAGERS: dict[str, Any] = {}
+_MEMORY_MANAGER_FAILED: set[str] = set()
+
+
+@contextlib.contextmanager
+def _redirect_stdout_to_stderr() -> Iterator[None]:
+    """Ensure tool/plugin side-effect output never pollutes MCP JSON-RPC stdout."""
+    sink = sys.stderr
+    if sink is None:
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            with contextlib.redirect_stdout(devnull):
+                yield
+        return
+    with contextlib.redirect_stdout(sink):
+        yield
+
+
+@contextlib.contextmanager
+def _isolated_mcp_stdout() -> Iterator[TextIO]:
+    """Reserve real stdout solely for JSON-RPC frames and route everything else to stderr."""
+    orig_stdout = sys.stdout
+    mcp_out: TextIO = orig_stdout
+    dup_stdout_fd: int | None = None
+    orig_stdout_fd: int | None = None
+    close_mcp_out = False
+    fallback_devnull: TextIO | None = None
+    sink = sys.stderr
+
+    try:
+        if sink is not None and orig_stdout is sys.__stdout__ and sink is sys.__stderr__:
+            try:
+                orig_stdout_fd = orig_stdout.fileno()
+                stderr_fd = sink.fileno()
+                dup_stdout_fd = os.dup(orig_stdout_fd)
+                os.dup2(stderr_fd, orig_stdout_fd)
+                mcp_out = os.fdopen(dup_stdout_fd, "w", encoding="utf-8", closefd=False)
+                close_mcp_out = True
+            except (AttributeError, OSError, io.UnsupportedOperation):
+                if dup_stdout_fd is not None:
+                    try:
+                        os.close(dup_stdout_fd)
+                    except OSError:
+                        pass
+                    dup_stdout_fd = None
+                mcp_out = orig_stdout
+
+        if sink is not None:
+            sys.stdout = sink
+        else:
+            fallback_devnull = open(os.devnull, "w", encoding="utf-8")
+            sys.stdout = fallback_devnull
+        yield mcp_out
+    finally:
+        try:
+            mcp_out.flush()
+        except Exception:
+            pass
+        if close_mcp_out:
+            try:
+                mcp_out.close()
+            except Exception:
+                pass
+        if dup_stdout_fd is not None and orig_stdout_fd is not None:
+            try:
+                os.dup2(dup_stdout_fd, orig_stdout_fd)
+            except OSError:
+                pass
+            try:
+                os.close(dup_stdout_fd)
+            except OSError:
+                pass
+        sys.stdout = orig_stdout
+        if fallback_devnull is not None:
+            try:
+                fallback_devnull.close()
+            except Exception:
+                pass
+
+
+def _ensure_repo_root_on_path() -> str:
+    repo_root = str(Path(__file__).resolve().parents[3])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return repo_root
 
 
 def _hermes_home() -> Path:
@@ -17,69 +103,123 @@ def _hermes_home() -> Path:
     return Path(raw).expanduser()
 
 
-def _memories_dir() -> Path:
-    return _hermes_home() / "memories"
-
-
 def _skills_dir() -> Path:
     return _hermes_home() / "skills"
 
 
-def _read_text_safe(path: Path) -> str:
+def _get_memory_manager() -> Any:
+    """Lazily load and initialize the configured external MemoryProvider (if any) for HERMES_HOME."""
+    home_str = str(_hermes_home().resolve())
+    if home_str in _MEMORY_MANAGERS:
+        return _MEMORY_MANAGERS[home_str]
+    if home_str in _MEMORY_MANAGER_FAILED:
+        return None
     try:
-        return path.read_text(encoding="utf-8") if path.is_file() else ""
-    except Exception as exc:
-        return f"[error reading {path.name}: {exc}]"
+        _ensure_repo_root_on_path()
+        from agent.memory_manager import MemoryManager
+        from agent.memory_provider import is_core_memory_provider
+        from plugins.memory import load_memory_provider
+        from tools.memory_tool import get_builtin_memory_config
+
+        mem_cfg = get_builtin_memory_config()
+        provider_name = str(mem_cfg.get("provider") or "").strip()
+        if not provider_name or is_core_memory_provider(provider_name):
+            _MEMORY_MANAGERS[home_str] = None
+            return None
+
+        mp = load_memory_provider(provider_name)
+        if mp is None or not mp.is_available():
+            _MEMORY_MANAGER_FAILED.add(home_str)
+            return None
+
+        mgr = MemoryManager()
+        mgr.add_provider(mp)
+        if not mgr.providers:
+            _MEMORY_MANAGER_FAILED.add(home_str)
+            return None
+
+        init_kwargs: dict[str, Any] = {
+            "session_id": os.environ.get("HERMES_SESSION_ID") or "agy-acp-mcp",
+            "platform": os.environ.get("HERMES_PLATFORM") or "cli",
+            "hermes_home": home_str,
+            "agent_context": "primary",
+        }
+        for env_key, kw_key in (
+            ("HERMES_USER_ID", "user_id"),
+            ("HERMES_USER_ID_ALT", "user_id_alt"),
+            ("HERMES_CHAT_ID", "chat_id"),
+            ("HERMES_THREAD_ID", "thread_id"),
+        ):
+            val = os.environ.get(env_key)
+            if val:
+                init_kwargs[kw_key] = val
+
+        if not mgr.initialize_for_agent(**init_kwargs):
+            _MEMORY_MANAGER_FAILED.add(home_str)
+            return None
+        _MEMORY_MANAGERS[home_str] = mgr
+        return mgr
+    except Exception:
+        _MEMORY_MANAGER_FAILED.add(home_str)
+        return None
 
 
 def _tool_memory_read(args: dict[str, Any]) -> str:
+    _ensure_repo_root_on_path()
+    from tools.memory_tool import load_on_disk_store
+    from tools.memory_tool_store import ENTRY_DELIMITER
+
     target = str(args.get("target") or "all").lower()
-    mdir = _memories_dir()
+    store = load_on_disk_store()
     parts: list[str] = []
     if target in ("all", "memory"):
-        content = _read_text_safe(mdir / "MEMORY.md")
-        parts.append(f"## MEMORY.md\n{content or '(empty)'}")
+        block = store.format_for_system_prompt("memory")
+        if block:
+            parts.append(block)
+        elif store.memory_entries:
+            parts.append(f"## MEMORY.md [{store._usage('memory')}]\n{ENTRY_DELIMITER.join(store.memory_entries)}")
+        else:
+            parts.append(f"## MEMORY.md [{store._usage('memory')}]\n(empty)")
     if target in ("all", "user"):
-        content = _read_text_safe(mdir / "USER.md")
-        parts.append(f"## USER.md\n{content or '(empty)'}")
+        block = store.format_for_system_prompt("user")
+        if block:
+            parts.append(block)
+        elif store.user_entries:
+            parts.append(f"## USER.md [{store._usage('user')}]\n{ENTRY_DELIMITER.join(store.user_entries)}")
+        else:
+            parts.append(f"## USER.md [{store._usage('user')}]\n(empty)")
     return "\n\n".join(parts)
 
 
 def _tool_memory_update(args: dict[str, Any]) -> str:
-    action = str(args.get("action") or "add").lower()
+    _ensure_repo_root_on_path()
+    from tools.memory_tool import load_on_disk_store, memory_tool
+
+    store = load_on_disk_store()
     target = str(args.get("target") or "memory").lower()
-    filename = "USER.md" if target == "user" else "MEMORY.md"
-    path = _memories_dir() / filename
-    path.parent.mkdir(parents=True, exist_ok=True)
-    current = path.read_text(encoding="utf-8") if path.is_file() else ""
-    content = str(args.get("content") or "").strip()
-    old_text = str(args.get("old_text") or "").strip()
-
-    if action == "add":
-        if not content:
-            return "Error: 'content' is required for action='add'."
-        sep = "\n" if current and not current.endswith("\n") else ""
-        updated = f"{current}{sep}{content}\n"
-    elif action == "replace":
-        if not old_text or not content:
-            return "Error: 'old_text' and 'content' are required for action='replace'."
-        if old_text not in current:
-            return f"Error: '{old_text}' not found in {filename}."
-        updated = current.replace(old_text, content, 1)
-    elif action == "remove":
-        needle = old_text or content
-        if not needle:
-            return "Error: 'old_text' or 'content' is required for action='remove'."
-        if needle not in current:
-            return f"Error: '{needle}' not found in {filename}."
-        updated = "\n".join(line for line in current.splitlines() if needle not in line)
-        if updated and not updated.endswith("\n"):
-            updated += "\n"
-    else:
-        return f"Error: unsupported action '{action}' (expected add, replace, or remove)."
-
-    path.write_text(updated, encoding="utf-8")
-    return f"Updated {filename} ({action})."
+    result = memory_tool(
+        action=args.get("action"),
+        target=target,
+        content=args.get("content"),
+        old_text=args.get("old_text"),
+        new_text=args.get("new_text"),
+        operations=args.get("operations"),
+        store=store,
+    )
+    mgr = _get_memory_manager()
+    if mgr is not None:
+        mgr.notify_memory_tool_write(
+            result,
+            {**args, "target": target},
+            build_metadata=lambda: {
+                "write_origin": "assistant_tool",
+                "execution_context": "foreground",
+                "session_id": os.environ.get("HERMES_SESSION_ID") or "",
+                "platform": os.environ.get("HERMES_PLATFORM") or "cli",
+                "tool_name": "memory",
+            },
+        )
+    return str(result)
 
 
 def _tool_skills_list(_args: dict[str, Any]) -> str:
@@ -123,36 +263,29 @@ def _tool_skill_write(args: dict[str, Any]) -> str:
 
 
 def _tool_session_search(args: dict[str, Any]) -> str:
-    query = str(args.get("query") or "").strip()
-    limit = min(max(int(args.get("limit") or 10), 1), 30)
-    if not query:
-        return "Error: 'query' is required."
-    db_path = _hermes_home() / "state.db"
-    if not db_path.is_file():
-        return "No Hermes state.db found."
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                "SELECT m.session_id, m.role, substr(m.content, 1, 300) AS snippet "
-                "FROM messages_fts f JOIN messages m ON m.id = f.rowid "
-                "WHERE messages_fts MATCH ? ORDER BY m.id DESC LIMIT ?",
-                (query, limit),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = conn.execute(
-                "SELECT session_id, role, substr(content, 1, 300) AS snippet "
-                "FROM messages WHERE content LIKE ? ORDER BY id DESC LIMIT ?",
-                (f"%{query}%", limit),
-            ).fetchall()
-        finally:
-            conn.close()
-    except Exception as exc:
-        return f"Error searching sessions: {exc}"
-    if not rows:
-        return f"No matches for '{query}'."
-    return "\n\n".join(f"[{r['session_id']} | {r['role']}]\n{r['snippet']}" for r in rows)
+    _ensure_repo_root_on_path()
+    from tools.session_search_tool import session_search
+
+    kwargs: dict[str, Any] = {
+        "query": str(args.get("query") or ""),
+        "current_session_id": os.environ.get("HERMES_SESSION_ID") or None,
+    }
+    for key in (
+        "role_filter",
+        "limit",
+        "session_id",
+        "around_message_id",
+        "window",
+        "sort",
+        "profile",
+        "detail",
+        "after",
+        "before",
+        "exclude_session_ids",
+    ):
+        if key in args and args[key] is not None:
+            kwargs[key] = args[key]
+    return str(session_search(**kwargs))
 
 
 def _tool_delegate_subagent(args: dict[str, Any]) -> str:
@@ -161,22 +294,47 @@ def _tool_delegate_subagent(args: dict[str, Any]) -> str:
     if not goal:
         return "Error: 'goal' is required."
     try:
-        repo_root = str(Path(__file__).resolve().parents[3])
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        from run_agent import AIAgent
+        with _redirect_stdout_to_stderr():
+            _ensure_repo_root_on_path()
+            from hermes_cli.config import load_config
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+            from run_agent import AIAgent
 
-        kwargs: dict[str, Any] = {
-            "backend": "native",
-            "platform": "subagent",
-            "quiet_mode": True,
-            "skip_background_review": True,
-        }
-        if model:
-            kwargs["model"] = model
-        sub = AIAgent(**kwargs)
-        result = sub.run_conversation(goal)
-        return str((result or {}).get("final_response") or "")
+            cfg = load_config()
+            model_cfg = cfg.get("model") or {}
+            if isinstance(model_cfg, str):
+                default_model = model_cfg.strip()
+                default_provider = None
+            else:
+                default_model = str(model_cfg.get("default") or "").strip()
+                default_provider = str(model_cfg.get("provider") or "").strip() or None
+
+            resolved_model = model or default_model
+            kwargs: dict[str, Any] = {
+                "backend": "native",
+                "platform": "subagent",
+                "quiet_mode": True,
+                "skip_background_review": True,
+            }
+            if resolved_model:
+                kwargs["model"] = resolved_model
+            try:
+                runtime = resolve_runtime_provider(
+                    requested=default_provider,
+                    model=resolved_model or None,
+                )
+                if runtime.get("provider"):
+                    kwargs["provider"] = runtime["provider"]
+                if runtime.get("base_url"):
+                    kwargs["base_url"] = runtime["base_url"]
+                if runtime.get("api_key"):
+                    kwargs["api_key"] = runtime["api_key"]
+            except Exception:
+                if default_provider:
+                    kwargs["provider"] = default_provider
+            sub = AIAgent(**kwargs)
+            result = sub.run_conversation(goal)
+            return str((result or {}).get("final_response") or "")
     except Exception as exc:
         return f"Error running Hermes native subagent: {exc}"
 
@@ -186,9 +344,7 @@ def _tool_cronjob(args: dict[str, Any]) -> str:
     if not action:
         return "Error: 'action' is required (e.g. list, create, update, remove, pause, resume, run)."
     try:
-        repo_root = str(Path(__file__).resolve().parents[3])
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
+        _ensure_repo_root_on_path()
         from tools.cronjob_tools import cronjob
 
         allowed_keys = {
@@ -238,16 +394,33 @@ TOOLS = [
     },
     {
         "name": "hermes_memory_update",
-        "description": "Add, replace, or remove entries in Hermes persistent MEMORY.md or USER.md.",
+        "description": (
+            "Add, patch, or remove entries in Hermes persistent MEMORY.md or USER.md "
+            "(supports single op via action/content/old_text or atomic batch via operations[])."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "replace", "remove"]},
+                "action": {"type": "string", "enum": ["add", "patch", "remove"]},
                 "target": {"type": "string", "enum": ["memory", "user"], "default": "memory"},
                 "content": {"type": "string"},
                 "old_text": {"type": "string"},
+                "operations": {
+                    "type": "array",
+                    "description": (
+                        "Atomic batch of {action, content?, old_text?} changes checked against final char budget."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                            "content": {"type": "string"},
+                            "old_text": {"type": "string"},
+                        },
+                        "required": ["action"],
+                    },
+                },
             },
-            "required": ["action"],
         },
     },
     {
@@ -278,14 +451,26 @@ TOOLS = [
     },
     {
         "name": "hermes_session_search",
-        "description": "Search past Hermes conversation transcripts in state.db.",
+        "description": (
+            "Search or read past Hermes conversations (FTS5), scroll inside a session, or browse recent sessions."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 10},
+                "query": {"type": "string", "description": "Search query (discovery or in-session search)."},
+                "limit": {"type": "integer", "description": "Max sessions to return (1-10).", "maximum": 10},
+                "sort": {"type": "string", "enum": ["newest", "oldest"]},
+                "detail": {"type": "string", "enum": ["adaptive", "full"], "default": "adaptive"},
+                "after": {"type": "string", "description": "Inclusive lower bound (ISO date or 7d/24h/2w)."},
+                "before": {"type": "string", "description": "Exclusive upper bound (ISO date or 7d/24h/2w)."},
+                "exclude_session_ids": {"type": "array", "items": {"type": "string"}},
+                "session_id": {"type": "string", "description": "Session ID to scroll, search, or read."},
+                "around_message_id": {"type": "integer", "description": "Anchor message ID for scroll mode."},
+                "window": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                "role_filter": {"type": "string", "description": "Comma-separated roles (e.g. user,assistant,tool)."},
+                "profile": {"type": "string", "description": "Optional profile name to read from."},
             },
-            "required": ["query"],
+            "required": [],
         },
     },
     {
@@ -329,7 +514,85 @@ TOOLS = [
             "required": ["path"],
         },
     },
+    {
+        "name": "hermes_image_generate",
+        "description": "Generate or edit images using Hermes's configured image generation backend.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Text prompt describing the image to generate or edit."},
+                "aspect_ratio": {"type": "string", "description": "Optional aspect ratio (e.g. '1:1', '16:9', '9:16')."},
+                "image_url": {"type": "string", "description": "Optional source image path or URL for image-to-image editing."},
+                "reference_image_urls": {"type": "array", "items": {"type": "string"}, "description": "Optional reference image paths or URLs."},
+                "model": {"type": "string", "description": "Optional model override."},
+                "upscale": {"type": "boolean", "description": "Optional upscale flag."},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "hermes_kanban",
+        "description": "Manage Hermes Kanban tasks (list, show, create, complete, block, unblock, comment, request_review, request_changes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "show", "create", "complete", "block", "unblock", "comment", "request_review", "request_changes"],
+                    "description": "Kanban action to perform.",
+                },
+                "task_id": {"type": "string", "description": "Task ID for show/complete/block/unblock/comment/request_review/request_changes."},
+                "title": {"type": "string", "description": "Task title for create."},
+                "description": {"type": "string", "description": "Task description for create."},
+                "status": {"type": "string", "description": "Filter status for list (e.g. todo, in_progress, review, done, blocked)."},
+                "priority": {"type": "string", "description": "Priority for create (low, medium, high, urgent)."},
+                "comment": {"type": "string", "description": "Comment text for comment/block/request_changes."},
+                "reason": {"type": "string", "description": "Reason for block/request_changes."},
+                "summary": {"type": "string", "description": "Summary for complete/request_review."},
+                "limit": {"type": "integer", "description": "Max tasks to return for list."},
+            },
+            "required": ["action"],
+        },
+    },
 ]
+
+def _tool_image_generate(args: dict[str, Any]) -> str:
+    try:
+        with _redirect_stdout_to_stderr():
+            _ensure_repo_root_on_path()
+            from tools.image_generation_tool import _handle_image_generate
+            return str(_handle_image_generate(args))
+    except Exception as exc:
+        return f"Error generating image: {exc}"
+
+
+def _tool_kanban(args: dict[str, Any]) -> str:
+    action = str(args.get("action") or "").strip()
+    if not action:
+        return "Error: 'action' is required."
+    try:
+        with _redirect_stdout_to_stderr():
+            _ensure_repo_root_on_path()
+            import tools.kanban_tools as kt
+            dispatch = {
+                "list": kt._handle_list,
+                "show": kt._handle_show,
+                "create": kt._handle_create,
+                "complete": kt._handle_complete,
+                "block": kt._handle_block,
+                "unblock": kt._handle_unblock,
+                "comment": kt._handle_comment,
+                "request_review": kt._handle_request_review,
+                "request_changes": kt._handle_request_changes,
+            }
+            fn = dispatch.get(action)
+            if fn is None:
+                return f"Error: unsupported kanban action '{action}'."
+            call_args = {k: v for k, v in args.items() if k != "action" and v is not None}
+            return str(fn(call_args))
+    except Exception as exc:
+        return f"Error running kanban '{action}': {exc}"
+
 
 _HANDLERS = {
     "hermes_memory_read": _tool_memory_read,
@@ -341,16 +604,46 @@ _HANDLERS = {
     "hermes_delegate_subagent": _tool_delegate_subagent,
     "hermes_cronjob": _tool_cronjob,
     "hermes_send_media": _tool_send_media,
+    "hermes_image_generate": _tool_image_generate,
+    "hermes_kanban": _tool_kanban,
 }
 
 _PLUGINS_LOADED = False
 
 
+def _memory_provider_mcp_tools() -> list[dict[str, Any]]:
+    """Expose configured external MemoryProvider tools (e.g. fact_store, fact_feedback, fact_experience)."""
+    mgr = _get_memory_manager()
+    if mgr is None:
+        return []
+    try:
+        mcp_tools: list[dict[str, Any]] = []
+        for schema in mgr.get_all_tool_schemas():
+            name = str(schema.get("name") or "").strip()
+            if not name or name in _HANDLERS:
+                continue
+            mcp_tools.append({
+                "name": name,
+                "description": str(schema.get("description") or ""),
+                "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
+            })
+        return mcp_tools
+    except Exception:
+        return []
+
+
+def _call_memory_provider_tool(name: str, args: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]] | None:
+    """Dispatch a configured MemoryProvider tool via MemoryManager.handle_tool_call."""
+    mgr = _get_memory_manager()
+    if mgr is None or not mgr.has_tool(name):
+        return None
+    result = mgr.handle_tool_call(name, args)
+    return True, [{"type": "text", "text": str(result)}]
+
+
 def _ensure_hermes_plugins_loaded() -> tuple[Any, Any]:
     global _PLUGINS_LOADED
-    repo_root = str(Path(__file__).resolve().parents[3])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
+    _ensure_repo_root_on_path()
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     from tools.registry import registry
 
@@ -406,66 +699,94 @@ def _call_plugin_tool(name: str, args: dict[str, Any]) -> tuple[bool, list[dict[
 
 
 def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
-    method = req.get("method")
-    req_id = req.get("id")
-    params = req.get("params") or {}
+    with _redirect_stdout_to_stderr():
+        method = req.get("method")
+        req_id = req.get("id")
+        params = req.get("params") or {}
 
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hermes-bridge", "version": "1.0.0"},
-            },
-        }
-    if method == "notifications/initialized":
-        return None
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [*TOOLS, *_plugin_mcp_tools()]}}
-    if method == "tools/call":
-        name = params.get("name")
-        args = params.get("arguments") or {}
-        clean_args = args if isinstance(args, dict) else {}
-        handler = _HANDLERS.get(name)
-        if handler is not None:
-            text = handler(clean_args)
+        if method == "initialize":
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": text}], "isError": False},
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hermes-bridge", "version": "1.0.0"},
+                },
             }
-        ok, content = _call_plugin_tool(str(name or ""), clean_args)
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"content": content, "isError": not ok},
-        }
-    if req_id is not None:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
-    return None
+        if method == "notifications/initialized":
+            return None
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            all_tools: list[dict[str, Any]] = []
+            seen_names: set[str] = set()
+            for tool in (*TOOLS, *_memory_provider_mcp_tools(), *_plugin_mcp_tools()):
+                tname = tool.get("name")
+                if tname and tname not in seen_names:
+                    seen_names.add(tname)
+                    all_tools.append(tool)
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": all_tools}}
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments") or {}
+            clean_args = args if isinstance(args, dict) else {}
+            handler = _HANDLERS.get(name)
+            if handler is not None:
+                text = handler(clean_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": text}], "isError": False},
+                }
+            mp_res = _call_memory_provider_tool(name, clean_args)
+            if mp_res is not None:
+                ok, content = mp_res
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": content, "isError": not ok},
+                }
+            ok, content = _call_plugin_tool(name, clean_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": content, "isError": not ok},
+            }
+        if req_id is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        return None
 
 
 def main() -> None:
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    import concurrent.futures
+    import threading
+
+    write_lock = threading.Lock()
+
+    def _dispatch(req: dict[str, Any], mcp_out: Any) -> None:
         resp = _handle_request(req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            line_out = json.dumps(resp, ensure_ascii=False) + "\n"
+            with write_lock:
+                mcp_out.write(line_out)
+                mcp_out.flush()
+
+    with _isolated_mcp_stdout() as mcp_out:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                pool.submit(_dispatch, req, mcp_out)
 
 
 if __name__ == "__main__":
