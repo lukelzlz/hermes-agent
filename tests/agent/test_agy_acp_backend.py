@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,7 +76,7 @@ def test_hermes_mcp_server_memory_and_skills_roundtrip(tmp_path):
     assert {
         "hermes_memory_read", "hermes_memory_update", "hermes_skills_list",
         "hermes_skill_write", "hermes_session_search", "hermes_delegate_subagent",
-        "hermes_cronjob", "hermes_send_media",
+        "hermes_delegate_status", "hermes_cronjob", "hermes_send_media",
     } <= tool_names
     assert "Prefer uv over pip" in responses[3]["result"]["content"][0]["text"]
     assert "deploy-app: Deploy helper" in responses[5]["result"]["content"][0]["text"]
@@ -289,3 +291,187 @@ def test_slim_system_context_prefers_soul_and_platform_guidance(tmp_path):
     assert ".archive" not in ctx
     assert "HUGE_FALLBACK" not in ctx
     assert "NEVER output local file:// links" in ctx
+
+
+# ---------------------------------------------------------------------------
+# hermes_delegate_subagent: 170s sync wait -> running_async + wake-back
+# ---------------------------------------------------------------------------
+
+
+def _delegate_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_SESSION_ID", "s-delegate")
+    monkeypatch.setenv("HERMES_DEFAULT_DELIVER", "telegram:42")
+    from plugins.agent_backend.agy_acp import hermes_mcp_server
+
+    monkeypatch.setattr(hermes_mcp_server, "_DELEGATE_ACTIVE", 0, raising=False)
+    return hermes_mcp_server
+
+
+def test_delegate_task_store_roundtrip(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    task = delegate_tasks.create_task(goal="do a thing", deliver_target="telegram:42")
+    assert delegate_tasks.read_task(task["task_id"])["status"] == "running"
+    delegate_tasks.finish_task(task["task_id"], status="done", result="ok!")
+    delegate_tasks.update_task(task["task_id"], sync_returned=True, wake_status="pending")
+
+    assert [t["task_id"] for t in delegate_tasks.pending_wakes()] == [task["task_id"]]
+    view = delegate_tasks.public_view(delegate_tasks.read_task(task["task_id"]))
+    assert view["status"] == "done" and view["result"] == "ok!"
+    # path traversal / unknown ids never touch the filesystem
+    assert delegate_tasks.read_task("../../etc/passwd") is None
+    # wake claim is idempotent
+    assert delegate_tasks.update_task(task["task_id"], expect_wake_status="pending", wake_status="in_progress")
+    assert delegate_tasks.update_task(task["task_id"], expect_wake_status="pending", wake_status="in_progress") is None
+
+
+def test_delegate_subagent_times_out_to_running_async(monkeypatch, tmp_path):
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    release = threading.Event()
+
+    def _slow(goal, model):
+        release.wait(10)
+        return "late result"
+
+    monkeypatch.setattr(mcp, "_run_delegate_agent", _slow)
+    payload = json.loads(mcp._tool_delegate_subagent({"goal": "slow job", "wait_seconds": 0.2}))
+    assert payload["status"] == "running_async"
+    assert payload["task_id"].startswith("dl-")
+    task_id = payload["task_id"]
+    assert json.loads(mcp._tool_delegate_status({"task_id": task_id}))["status"] == "running"
+
+    release.set()
+    deadline = time.time() + 10
+    status = {}
+    while time.time() < deadline:
+        status = json.loads(mcp._tool_delegate_status({"task_id": task_id}))
+        if status["status"] == "done":
+            break
+        time.sleep(0.05)
+    assert status["status"] == "done"
+    assert status["result"] == "late result"
+    # the result still has to be pushed back into agy
+    assert status["wake_status"] == "pending"
+
+
+def test_delegate_subagent_sync_returns_result(monkeypatch, tmp_path):
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(mcp, "_run_delegate_agent", lambda goal, model: f"done:{goal}")
+
+    out = mcp._tool_delegate_subagent({"goal": "fast job"})
+    assert out == "done:fast job"
+    listed = json.loads(mcp._tool_delegate_status({}))
+    assert listed["status"] == "listed"
+    assert listed["tasks"][0]["status"] == "done"
+    assert listed["tasks"][0]["wake_status"] == "none"
+
+
+def test_delegate_subagent_requires_goal(monkeypatch, tmp_path):
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    assert mcp._tool_delegate_subagent({"goal": "  "}).startswith("Error:")
+    assert json.loads(mcp._tool_delegate_status({"task_id": "dl-nope-nope"}))["status"] == "not_found"
+
+
+def _finished_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    task = delegate_tasks.create_task(
+        goal="summarise the logs",
+        hermes_session_id="s-wake",
+        platform="telegram",
+        chat_id="42",
+        deliver_target="telegram:42",
+        cwd=str(tmp_path),
+    )
+    delegate_tasks.finish_task(task["task_id"], status="done", result="the logs say OK")
+    delegate_tasks.update_task(task["task_id"], sync_returned=True, wake_status="pending")
+    return delegate_tasks.read_task(task["task_id"])
+
+
+def test_dispatch_delegate_wake_injects_prompt_and_delivers(monkeypatch, tmp_path):
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    prompts: list[str] = []
+    delivered: list[tuple[str, str]] = []
+
+    class _FakeClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            return "acp-1"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            prompts.append(prompt_blocks[0]["text"])
+            return AcpTurnResult(session_id=session_id, final_response="agy woke: logs OK")
+
+    outcome = agy_backend._dispatch_delegate_wake(
+        task,
+        get_client=lambda: _FakeClient(),
+        deliver=lambda target, text: (delivered.append((target, text)), (True, ""))[1],
+        acp_session_lookup=lambda sid: "acp-1",
+    )
+    assert outcome == "delivered"
+    assert task["task_id"] in prompts[0]
+    assert "the logs say OK" in prompts[0]
+    assert delivered == [("telegram:42", "agy woke: logs OK")]
+
+    stored = delegate_tasks.read_task(task["task_id"])
+    assert stored["wake_status"] == "delivered"
+    assert stored["wake_response"] == "agy woke: logs OK"
+    # already-woken tasks are never dispatched twice
+    assert agy_backend._dispatch_delegate_wake(task, get_client=lambda: _FakeClient()) == "skipped"
+
+
+def test_dispatch_delegate_wake_without_acp_session_delivers_directly(monkeypatch, tmp_path):
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    delivered: list[tuple[str, str]] = []
+    outcome = agy_backend._dispatch_delegate_wake(
+        task,
+        get_client=lambda: pytest.fail("no ACP session -> must not spawn a client"),
+        deliver=lambda target, text: (delivered.append((target, text)), (True, ""))[1],
+        acp_session_lookup=lambda sid: None,
+    )
+    assert outcome == "delivered_direct"
+    assert delivered and delivered[0][0] == "telegram:42"
+    assert "the logs say OK" in delivered[0][1]
+    assert delegate_tasks.read_task(task["task_id"])["wake_status"] == "delivered_direct"
+
+
+def test_dispatch_delegate_wake_retries_then_falls_back(monkeypatch, tmp_path):
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    class _BrokenClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            raise RuntimeError("agy is gone")
+
+    delivered: list[tuple[str, str]] = []
+    deliver = lambda target, text: (delivered.append((target, text)), (True, ""))[1]
+
+    outcomes = [
+        agy_backend._dispatch_delegate_wake(
+            delegate_tasks.read_task(task["task_id"]),
+            get_client=lambda: _BrokenClient(),
+            deliver=deliver,
+            acp_session_lookup=lambda sid: "acp-1",
+        )
+        for _ in range(agy_backend._WAKE_MAX_ATTEMPTS)
+    ]
+    assert outcomes[:2] == ["deferred", "deferred"]
+    assert outcomes[2] == "delivered_direct"
+    assert delivered and "the logs say OK" in delivered[-1][1]
+    stored = delegate_tasks.read_task(task["task_id"])
+    assert stored["wake_status"] == "delivered_direct"
+    assert stored["wake_attempts"] == agy_backend._WAKE_MAX_ATTEMPTS

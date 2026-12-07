@@ -186,7 +186,8 @@ _BRIDGE_TOOL_MAPPING = (
     "- `skill_view` -> `hermes_skill_read`\n"
     "- `skill_manage` -> `hermes_skill_write`\n"
     "- `session_search` -> `hermes_session_search`\n"
-    "- `delegate_task` -> `hermes_delegate_subagent`\n"
+    "- `delegate_task` -> `hermes_delegate_subagent` (sync up to 170s, then async; "
+    "poll a running task with `hermes_delegate_status`)\n"
     "- `cronjob` / `cronjob_manage` -> `hermes_cronjob`\n"
     "- `MEDIA:<path>` attachments -> `hermes_send_media` (validates file path and formats the `MEDIA:<path>` tag)\n"
     "- External memory provider tools (`fact_store`, `fact_feedback`, `fact_experience`, when active) -> "
@@ -256,10 +257,329 @@ def _build_slim_system_context(
         "## Hermes Bridge\n"
         f"{platform_line}\n"
         "Use `hermes-bridge` MCP tools (`hermes_memory_read`/`update`, `hermes_skills_list`/`read`/`write`, "
-        "`hermes_session_search`, `hermes_cronjob`, `hermes_send_media`, `hermes_delegate_subagent`) "
+        "`hermes_session_search`, `hermes_cronjob`, `hermes_send_media`, `hermes_delegate_subagent`, "
+        "`hermes_delegate_status`) "
         "when interacting with Hermes memory, skills, cron, or native subagents."
     )
     return "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
+# Delegate wake: push finished ``hermes_delegate_subagent`` results back to agy
+# ---------------------------------------------------------------------------
+#
+# ``hermes_delegate_subagent`` (MCP tool inside ``agy acp``) returns
+# ``running_async`` after 170s and records the task under
+# ``$HERMES_HOME/delegate_tasks``.  The MCP server is agy's child and cannot
+# speak ACP back into it, but this process is agy's ACP *client*, so a daemon
+# watcher here injects a ``session/prompt`` into the live session and delivers
+# agy's follow-up answer to the originating chat.
+
+_WAKE_LOCK = threading.Lock()
+_WAKE_THREAD: Optional[threading.Thread] = None
+_WAKE_INTERVAL_SECONDS = 3.0
+_WAKE_MAX_ATTEMPTS = 3
+_WAKE_TURN_TIMEOUT_CAP = 300.0
+_WAKE_PROMPT_RESULT_CHARS = 12000
+_LAST_CLIENT_CFG: Optional[AcpClientConfig] = None
+
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _delegate_store() -> Any:
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    return delegate_tasks
+
+
+def _session_turn_lock(hermes_session_id: str) -> threading.Lock:
+    """One lock per Hermes session: a wake turn must never interleave with a user turn."""
+    key = hermes_session_id or "_anonymous"
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_LOCKS[key] = lock
+        return lock
+
+
+def _wake_prompt_text(task: Mapping[str, Any]) -> str:
+    task_id = str(task.get("task_id") or "")
+    goal = str(task.get("goal") or "").strip()
+    status = str(task.get("status") or "done")
+    body = str(task.get("result") or "") or (f"[subagent error] {task.get('error')}" if task.get("error") else "(no output)")
+    if len(body) > _WAKE_PROMPT_RESULT_CHARS:
+        body = body[:_WAKE_PROMPT_RESULT_CHARS] + (
+            f"\n...[truncated here; {len(body)} chars total, call hermes_delegate_status('{task_id}') for the rest]"
+        )
+    return (
+        f'<hermes_delegate_completion task_id="{task_id}" status="{status}">\n'
+        "The Hermes subagent you delegated earlier has finished.\n"
+        f"Original goal: {goal}\n\n"
+        f"Result:\n{body}\n"
+        "</hermes_delegate_completion>\n\n"
+        "Continue from this result now: if it answers what the user asked, reply with the final answer "
+        "(that reply is delivered to the user); if more work is still needed, keep going. "
+        "Do not re-run the same delegated task."
+    )
+
+
+def _fallback_message(task: Mapping[str, Any], body: str) -> str:
+    task_id = str(task.get("task_id") or "")
+    goal = str(task.get("goal") or "").strip()
+    header = f"后台子任务完成（{task_id}）" if task.get("status") == "done" else f"后台子任务失败（{task_id}）"
+    lines = [header]
+    if goal:
+        lines.append(f"目标：{goal}")
+    lines.append("")
+    lines.append(body or "(no output)")
+    return "\n".join(lines)
+
+
+def _deliver_delegate_text(target: str, text: str) -> tuple[bool, str]:
+    """Send a plain message to the originating chat through the gateway send tool."""
+    if not target:
+        return False, "no deliver target (session is not a chat platform)"
+    try:
+        from gateway.outbound.send import send_message_tool
+
+        raw = send_message_tool({"action": "send", "target": target, "message": text})
+    except Exception as exc:  # pragma: no cover - platform config dependent
+        return False, f"send raised: {exc}"
+    payload: Any = raw
+    if isinstance(raw, str):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = {}
+    if isinstance(payload, dict) and payload.get("error"):
+        return False, str(payload["error"])
+    return True, ""
+
+
+def _default_wake_client() -> AgyAcpClient:
+    backend = AgyAcpBackend()
+    cfg = _LAST_CLIENT_CFG
+    if cfg is None:
+        from hermes_cli.config import load_config
+
+        cfg = backend._build_client_config(backend.settings(load_config() or {}))
+    return backend._get_client(cfg)
+
+
+def _finish_wake(
+    task_id: str,
+    *,
+    wake_status: str,
+    response: str = "",
+    error: str = "",
+) -> None:
+    _delegate_store().update_task(
+        task_id,
+        wake_status=wake_status,
+        wake_response=(response or None),
+        wake_error=(error or None),
+        wake_updated_at=time.time(),
+    )
+
+
+def _requeue_or_fallback(
+    task: Mapping[str, Any],
+    *,
+    raw_text: str,
+    target: str,
+    deliver: Any,
+    error: str,
+) -> str:
+    """Retry the wake a few times, then deliver the raw result so nothing is lost."""
+    store = _delegate_store()
+    task_id = str(task.get("task_id") or "")
+    attempts = int(task.get("wake_attempts") or 0) + 1
+    if attempts < _WAKE_MAX_ATTEMPTS:
+        store.update_task(
+            task_id,
+            wake_status="pending",
+            wake_attempts=attempts,
+            wake_error=error[:500],
+            wake_updated_at=time.time(),
+        )
+        logger.info("delegate wake for %s failed (%s); retry %d/%d", task_id, error, attempts, _WAKE_MAX_ATTEMPTS)
+        return "deferred"
+    ok, send_err = deliver(target, _fallback_message(task, raw_text))
+    store.update_task(task_id, wake_attempts=attempts, wake_updated_at=time.time())
+    if ok:
+        _finish_wake(task_id, wake_status="delivered_direct", error=f"wake failed: {error}"[:500])
+        return "delivered_direct"
+    _finish_wake(task_id, wake_status="failed", error=f"wake failed: {error}; send failed: {send_err}"[:900])
+    return "failed"
+
+
+def _dispatch_delegate_wake(
+    task: Mapping[str, Any],
+    *,
+    get_client: Any = None,
+    deliver: Any = None,
+    acp_session_lookup: Any = None,
+) -> str:
+    """Wake agy for one finished delegate task.
+
+    Returns one of ``skipped`` / ``deferred`` / ``delivered`` / ``delivered_direct`` / ``failed``.
+    """
+    store = _delegate_store()
+    task_id = str(task.get("task_id") or "")
+    if not task_id:
+        return "skipped"
+    claimed = store.update_task(
+        task_id,
+        expect_wake_status=str(task.get("wake_status") or "pending"),
+        wake_status="in_progress",
+        wake_updated_at=time.time(),
+    )
+    if claimed is None:
+        return "skipped"
+    task = claimed
+
+    hermes_sid = str(task.get("hermes_session_id") or "")
+    deliver_fn = deliver or _deliver_delegate_text
+    lookup = acp_session_lookup or (
+        lambda sid: _load_acp_session_id(Path(get_hermes_home()), sid)
+    )
+    raw_text = str(task.get("result") or "") or (
+        f"[subagent error] {task.get('error')}" if task.get("error") else "(no output)"
+    )
+    target = str(task.get("deliver_target") or "")
+
+    try:
+        acp_sid = lookup(hermes_sid) if hermes_sid else None
+    except Exception:
+        acp_sid = None
+    if not acp_sid:
+        ok, send_err = deliver_fn(target, _fallback_message(task, raw_text))
+        if ok:
+            _finish_wake(task_id, wake_status="delivered_direct", error="no acp session to wake")
+            return "delivered_direct"
+        _finish_wake(task_id, wake_status="failed", error=f"no acp session; send failed: {send_err}"[:900])
+        return "failed"
+
+    try:
+        client = (get_client or _default_wake_client)()
+    except Exception as exc:
+        return _requeue_or_fallback(task, raw_text=raw_text, target=target, deliver=deliver_fn, error=f"client: {exc}")
+
+    cfg = getattr(client, "config", None)
+    turn_timeout = float(getattr(cfg, "turn_timeout", 600.0) or 600.0)
+    wake_timeout = min(turn_timeout, _WAKE_TURN_TIMEOUT_CAP)
+    mcp_servers = _build_mcp_servers(
+        Path(get_hermes_home()),
+        bool(getattr(cfg, "enable_mcp_bridge", True)),
+        session_id=hermes_sid,
+        default_deliver=target,
+        expose_plugin_tools=bool(getattr(cfg, "expose_plugin_tools", False)),
+        platform=str(task.get("platform") or ""),
+        chat_id=str(task.get("chat_id") or ""),
+        thread_id=str(task.get("thread_id") or ""),
+    )
+    cwd = str(task.get("cwd") or "") or str(resolve_agent_cwd() or os.getcwd())
+    prompt_blocks = [{"type": "text", "text": _wake_prompt_text(task)}]
+
+    lock = _session_turn_lock(hermes_sid)
+    if not lock.acquire(timeout=10.0):
+        store.update_task(
+            task_id,
+            wake_status="pending",
+            wake_error="session busy (user turn running); will retry",
+            wake_updated_at=time.time(),
+        )
+        return "deferred"
+
+    try:
+        async def _wake() -> Any:
+            sid = await client.create_or_resume_session(
+                cwd=cwd,
+                mcp_servers=mcp_servers,
+                resume_session_id=acp_sid,
+            )
+            return await client.run_prompt(session_id=sid, prompt_blocks=prompt_blocks)
+
+        future = get_loop_thread().submit_future(_wake())
+        try:
+            turn = future.result(timeout=wake_timeout + 30.0)
+        except Exception as exc:
+            future.cancel()
+            try:
+                get_loop_thread().submit(
+                    client.notify("session/cancel", {"sessionId": acp_sid}), timeout=5.0
+                )
+            except Exception:
+                logger.debug("delegate wake cancel failed", exc_info=True)
+            raise exc
+    except Exception as exc:
+        return _requeue_or_fallback(task, raw_text=raw_text, target=target, deliver=deliver_fn, error=f"wake turn: {exc}")
+    finally:
+        lock.release()
+
+    final_text = str(getattr(turn, "final_response", "") or "").strip()
+    turn_error = getattr(turn, "error", None)
+    if not final_text or turn_error:
+        ok, send_err = deliver_fn(target, _fallback_message(task, raw_text))
+        if ok:
+            _finish_wake(
+                task_id,
+                wake_status="delivered_direct",
+                response=final_text,
+                error=f"wake turn produced no text: {turn_error or 'empty'}"[:500],
+            )
+            return "delivered_direct"
+        _finish_wake(
+            task_id,
+            wake_status="failed",
+            response=final_text,
+            error=f"wake turn produced no text ({turn_error or 'empty'}); send failed: {send_err}"[:900],
+        )
+        return "failed"
+
+    ok, send_err = deliver_fn(target, final_text)
+    if ok:
+        _finish_wake(task_id, wake_status="delivered", response=final_text)
+        return "delivered"
+    # agy was woken and answered, but the chat delivery failed: keep the answer on the task.
+    _finish_wake(
+        task_id,
+        wake_status="failed",
+        response=final_text,
+        error=f"delivery failed: {send_err}"[:900],
+    )
+    return "failed"
+
+
+def _delegate_wake_loop() -> None:
+    store = _delegate_store()
+    while True:
+        try:
+            for task in store.pending_wakes():
+                try:
+                    _dispatch_delegate_wake(task)
+                except Exception:
+                    logger.debug("delegate wake dispatch raised", exc_info=True)
+        except Exception:
+            logger.debug("delegate wake scan raised", exc_info=True)
+        time.sleep(_WAKE_INTERVAL_SECONDS)
+
+
+def _start_delegate_wake_watcher() -> None:
+    """Start the daemon that pushes finished delegate results back into agy."""
+    global _WAKE_THREAD
+    if os.environ.get("HERMES_AGY_DELEGATE_WAKE", "1").strip() in ("0", "false", "no"):
+        return
+    with _WAKE_LOCK:
+        if _WAKE_THREAD is not None and _WAKE_THREAD.is_alive():
+            return
+        _WAKE_THREAD = threading.Thread(
+            target=_delegate_wake_loop, name="agy-acp-delegate-wake", daemon=True
+        )
+        _WAKE_THREAD.start()
+        logger.info("agy-acp delegate wake watcher started")
 
 
 class AgyAcpBackend(AgentBackend):
@@ -346,6 +666,10 @@ class AgyAcpBackend(AgentBackend):
         settings = self.settings(config or {})
         client_cfg = self._build_client_config(settings)
         client = self._get_client(client_cfg)
+
+        global _LAST_CLIENT_CFG
+        _LAST_CLIENT_CFG = client_cfg
+        _start_delegate_wake_watcher()
 
         hermes_home = Path(get_hermes_home())
         cwd = str(
@@ -475,7 +799,9 @@ class AgyAcpBackend(AgentBackend):
             )
 
         timeout = (client_cfg.turn_timeout + 30.0) if client_cfg.turn_timeout > 0 else None
-        turn = loop_thread.submit(_execute(), timeout=timeout)
+        # One turn at a time per session: the delegate-wake watcher may also drive agy.
+        with _session_turn_lock(hermes_sid):
+            turn = loop_thread.submit(_execute(), timeout=timeout)
 
         if turn.interrupted and callable(getattr(agent, "clear_interrupt", None)):
             try:

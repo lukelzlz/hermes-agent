@@ -78,6 +78,11 @@ class _AsyncLoopThread:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return fut.result(timeout=timeout if timeout and timeout > 0 else None)
 
+    def submit_future(self, coro: Any) -> Any:
+        """Like :meth:`submit`, but return the concurrent future so callers can time out / cancel."""
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
 
 _LOOP_THREAD_LOCK = threading.Lock()
 _LOOP_THREAD: Optional[_AsyncLoopThread] = None

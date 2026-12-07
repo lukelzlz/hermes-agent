@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Iterator, TextIO
 
@@ -14,6 +17,34 @@ PROTOCOL_VERSION = "2024-11-05"
 
 _MEMORY_MANAGERS: dict[str, Any] = {}
 _MEMORY_MANAGER_FAILED: set[str] = set()
+
+
+def _load_delegate_store() -> Any:
+    """Import the shared task store (package import when available, path otherwise)."""
+    try:
+        from plugins.agent_backend.agy_acp import delegate_tasks  # type: ignore
+
+        return delegate_tasks
+    except Exception:
+        spec = importlib.util.spec_from_file_location(
+            "agy_acp_delegate_tasks", Path(__file__).resolve().with_name("delegate_tasks.py")
+        )
+        if spec is None or spec.loader is None:  # pragma: no cover - defensive
+            raise
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+_DELEGATE = _load_delegate_store()
+
+#: How long a ``hermes_delegate_subagent`` call blocks before going async (spec: 2m50s).
+DELEGATE_SYNC_WAIT_SECONDS = 170.0
+#: Cap on concurrently running delegated subagents inside one bridge process.
+DELEGATE_MAX_CONCURRENT = 3
+
+_DELEGATE_SLOTS_LOCK = threading.Lock()
+_DELEGATE_ACTIVE = 0
 
 
 @contextlib.contextmanager
@@ -288,55 +319,180 @@ def _tool_session_search(args: dict[str, Any]) -> str:
     return str(session_search(**kwargs))
 
 
+def _run_delegate_agent(goal: str, model: str) -> str:
+    """Build a Hermes native subagent and run it to completion (blocking)."""
+    with _redirect_stdout_to_stderr():
+        _ensure_repo_root_on_path()
+        from hermes_cli.config import load_config
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        from run_agent import AIAgent
+
+        cfg = load_config()
+        model_cfg = cfg.get("model") or {}
+        if isinstance(model_cfg, str):
+            default_model = model_cfg.strip()
+            default_provider = None
+        else:
+            default_model = str(model_cfg.get("default") or "").strip()
+            default_provider = str(model_cfg.get("provider") or "").strip() or None
+
+        resolved_model = model or default_model
+        kwargs: dict[str, Any] = {
+            "backend": "native",
+            "platform": "subagent",
+            "quiet_mode": True,
+            "skip_background_review": True,
+        }
+        if resolved_model:
+            kwargs["model"] = resolved_model
+        try:
+            runtime = resolve_runtime_provider(
+                requested=default_provider,
+                model=resolved_model or None,
+            )
+            if runtime.get("provider"):
+                kwargs["provider"] = runtime["provider"]
+            if runtime.get("base_url"):
+                kwargs["base_url"] = runtime["base_url"]
+            if runtime.get("api_key"):
+                kwargs["api_key"] = runtime["api_key"]
+        except Exception:
+            if default_provider:
+                kwargs["provider"] = default_provider
+        sub = AIAgent(**kwargs)
+        result = sub.run_conversation(goal)
+        return str((result or {}).get("final_response") or "")
+
+
+def _coerce_wait_seconds(raw: Any) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DELEGATE_SYNC_WAIT_SECONDS
+    if value < 0:
+        return 0.0
+    return min(value, DELEGATE_SYNC_WAIT_SECONDS)
+
+
+def _delegate_deliver_target() -> str:
+    explicit = str(os.environ.get("HERMES_DEFAULT_DELIVER") or "").strip()
+    if explicit:
+        return explicit
+    platform = str(os.environ.get("HERMES_PLATFORM") or "").strip()
+    chat_id = str(os.environ.get("HERMES_CHAT_ID") or "").strip()
+    if platform and chat_id and platform != "cli":
+        return f"{platform}:{chat_id}"
+    return ""
+
+
+def _async_payload(task: dict[str, Any], elapsed: float) -> str:
+    task_id = str(task.get("task_id"))
+    payload = {
+        "status": "running_async",
+        "task_id": task_id,
+        "elapsed_seconds": round(elapsed, 1),
+        "message": (
+            f"Subagent still running after {int(elapsed)}s; it keeps working in the background. "
+            "When it finishes, the result is pushed back into this session as a new turn "
+            "(no need to wait). You may also poll with "
+            f"hermes_delegate_status(task_id=\"{task_id}\")."
+        ),
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _tool_delegate_subagent(args: dict[str, Any]) -> str:
     goal = str(args.get("goal") or "").strip()
     model = str(args.get("model") or "").strip()
     if not goal:
         return "Error: 'goal' is required."
+    wait_seconds = _coerce_wait_seconds(args.get("wait_seconds", DELEGATE_SYNC_WAIT_SECONDS))
+
+    global _DELEGATE_ACTIVE
+    with _DELEGATE_SLOTS_LOCK:
+        if _DELEGATE_ACTIVE >= DELEGATE_MAX_CONCURRENT:
+            return (
+                f"Error: {_DELEGATE_ACTIVE} Hermes subagent tasks are already running in this bridge "
+                f"(max {DELEGATE_MAX_CONCURRENT}). Poll hermes_delegate_status or wait for one to finish."
+            )
+        _DELEGATE_ACTIVE += 1
+
     try:
-        with _redirect_stdout_to_stderr():
-            _ensure_repo_root_on_path()
-            from hermes_cli.config import load_config
-            from hermes_cli.runtime_provider import resolve_runtime_provider
-            from run_agent import AIAgent
+        task = _DELEGATE.create_task(
+            goal=goal,
+            model=model,
+            wait_seconds=wait_seconds,
+            cwd=os.getcwd(),
+            hermes_session_id=str(os.environ.get("HERMES_SESSION_ID") or ""),
+            platform=str(os.environ.get("HERMES_PLATFORM") or ""),
+            chat_id=str(os.environ.get("HERMES_CHAT_ID") or ""),
+            thread_id=str(os.environ.get("HERMES_THREAD_ID") or ""),
+            deliver_target=_delegate_deliver_target(),
+        )
+    except Exception:
+        with _DELEGATE_SLOTS_LOCK:
+            _DELEGATE_ACTIVE -= 1
+        raise
+    task_id = str(task["task_id"])
+    finished = threading.Event()
 
-            cfg = load_config()
-            model_cfg = cfg.get("model") or {}
-            if isinstance(model_cfg, str):
-                default_model = model_cfg.strip()
-                default_provider = None
-            else:
-                default_model = str(model_cfg.get("default") or "").strip()
-                default_provider = str(model_cfg.get("provider") or "").strip() or None
+    def _run() -> None:
+        global _DELEGATE_ACTIVE
+        try:
+            result = _run_delegate_agent(goal, model)
+            _DELEGATE.finish_task(task_id, status="done", result=result)
+        except Exception as exc:  # pragma: no cover - exercised via injected runner
+            _DELEGATE.finish_task(task_id, status="error", error=str(exc))
+        finally:
+            with _DELEGATE_SLOTS_LOCK:
+                _DELEGATE_ACTIVE -= 1
+            finished.set()
 
-            resolved_model = model or default_model
-            kwargs: dict[str, Any] = {
-                "backend": "native",
-                "platform": "subagent",
-                "quiet_mode": True,
-                "skip_background_review": True,
-            }
-            if resolved_model:
-                kwargs["model"] = resolved_model
-            try:
-                runtime = resolve_runtime_provider(
-                    requested=default_provider,
-                    model=resolved_model or None,
-                )
-                if runtime.get("provider"):
-                    kwargs["provider"] = runtime["provider"]
-                if runtime.get("base_url"):
-                    kwargs["base_url"] = runtime["base_url"]
-                if runtime.get("api_key"):
-                    kwargs["api_key"] = runtime["api_key"]
-            except Exception:
-                if default_provider:
-                    kwargs["provider"] = default_provider
-            sub = AIAgent(**kwargs)
-            result = sub.run_conversation(goal)
-            return str((result or {}).get("final_response") or "")
-    except Exception as exc:
-        return f"Error running Hermes native subagent: {exc}"
+    threading.Thread(target=_run, name=f"hermes-delegate-{task_id}", daemon=True).start()
+
+    started = time.time()
+    if wait_seconds > 0:
+        finished.wait(wait_seconds)
+    elapsed = time.time() - started
+
+    current = _DELEGATE.read_task(task_id) or {}
+    if current.get("status") == "done":
+        # Finished inside the sync window (or exactly at the boundary): return inline.
+        return str(current.get("result") or "(subagent produced no text output)")
+    if current.get("status") == "error":
+        return f"Error running Hermes native subagent: {current.get('error') or 'unknown error'}"
+
+    # Timed out: mark it as async so the gateway watcher pushes the result back.
+    _DELEGATE.update_task(
+        task_id,
+        expect_status="running",
+        sync_returned=True,
+        wake_status="pending",
+        wake_updated_at=time.time(),
+    )
+    return _async_payload(current or task, elapsed)
+
+
+def _tool_delegate_status(args: dict[str, Any]) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id or task_id.lower() in ("latest", "list", "all"):
+        rows = _DELEGATE.list_tasks(limit=int(args.get("limit") or 10))
+        return json.dumps(
+            {
+                "status": "listed",
+                "tasks": [
+                    _DELEGATE.public_view(t, include_result=False) for t in rows
+                ],
+            },
+            ensure_ascii=False,
+        )
+    task = _DELEGATE.read_task(task_id)
+    if task is None:
+        return json.dumps(
+            {"status": "not_found", "task_id": task_id, "message": "No such delegate task id."},
+            ensure_ascii=False,
+        )
+    return json.dumps(_DELEGATE.public_view(task), ensure_ascii=False)
 
 
 def _tool_cronjob(args: dict[str, Any]) -> str:
@@ -475,14 +631,38 @@ TOOLS = [
     },
     {
         "name": "hermes_delegate_subagent",
-        "description": "Run a subtask using Hermes's native agent loop and configured model (e.g. DeepSeek).",
+        "description": (
+            "Run a subtask using Hermes's native agent loop and configured model (e.g. DeepSeek). "
+            "Waits up to 170s: returns the result inline when it finishes, otherwise returns "
+            '{"status": "running_async", "task_id": ...} and pushes the result back into this '
+            "session when the background task completes."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "goal": {"type": "string", "description": "Task instruction for the Hermes native subagent."},
                 "model": {"type": "string", "description": "Optional model override; defaults to Hermes config."},
+                "wait_seconds": {
+                    "type": "number",
+                    "description": "Max seconds to wait synchronously before returning running_async (0-170, default 170).",
+                },
             },
             "required": ["goal"],
+        },
+    },
+    {
+        "name": "hermes_delegate_status",
+        "description": (
+            "Check a delegated subagent task started by hermes_delegate_subagent: status, result, "
+            "and whether the result was already pushed back into this session."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task id from hermes_delegate_subagent (empty/latest lists recent tasks)."},
+                "limit": {"type": "integer", "description": "Max tasks to list when no task_id is given."},
+            },
+            "required": [],
         },
     },
     {
@@ -602,6 +782,7 @@ _HANDLERS = {
     "hermes_skill_write": _tool_skill_write,
     "hermes_session_search": _tool_session_search,
     "hermes_delegate_subagent": _tool_delegate_subagent,
+    "hermes_delegate_status": _tool_delegate_status,
     "hermes_cronjob": _tool_cronjob,
     "hermes_send_media": _tool_send_media,
     "hermes_image_generate": _tool_image_generate,
