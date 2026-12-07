@@ -165,10 +165,17 @@ def update_task(
     *,
     expect_status: str | None = None,
     expect_wake_status: str | None = None,
+    expect_wake_updated_at: float | None = None,
     **fields: Any,
 ) -> dict[str, Any] | None:
     """Patch a task. Returns the updated record, or ``None`` when it is gone or
-    the ``expect_*`` precondition no longer holds (lost race)."""
+    the ``expect_*`` precondition no longer holds (lost race).
+
+    ``expect_wake_updated_at`` acts as a wake generation: claiming a stale
+    ``in_progress`` wake must present the exact ``wake_updated_at`` it saw, so
+    only one watcher can re-claim it even though the status stays
+    ``in_progress``.
+    """
     if not is_valid_task_id(task_id):
         return None
     with _locked():
@@ -179,6 +186,10 @@ def update_task(
             return None
         if expect_wake_status is not None and task.get("wake_status") != expect_wake_status:
             return None
+        if expect_wake_updated_at is not None:
+            seen = task.get("wake_updated_at")
+            if not isinstance(seen, (int, float)) or abs(float(seen) - float(expect_wake_updated_at)) > 1e-6:
+                return None
         task.update({k: v for k, v in fields.items() if v is not None})
         task["updated_at"] = time.time()
         _write_atomic(task_path(task_id), task)

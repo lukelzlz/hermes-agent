@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -475,3 +477,198 @@ def test_dispatch_delegate_wake_retries_then_falls_back(monkeypatch, tmp_path):
     stored = delegate_tasks.read_task(task["task_id"])
     assert stored["wake_status"] == "delivered_direct"
     assert stored["wake_attempts"] == agy_backend._WAKE_MAX_ATTEMPTS
+
+
+def test_delegate_subagent_timeout_boundary_inlines_late_finish(monkeypatch, tmp_path):
+    """If the worker finishes exactly as the sync window closes, the CAS to
+    running_async loses; the finished result must be returned inline instead of
+    being silently replaced by a running_async payload nobody wakes for."""
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    release = threading.Event()
+    monkeypatch.setattr(
+        mcp, "_run_delegate_agent", lambda goal, model: (release.wait(10), "boundary result")[1]
+    )
+
+    real_update = mcp._DELEGATE.update_task
+    seen_ids: list[str] = []
+
+    def _racing_update(task_id, **kwargs):
+        if kwargs.get("expect_status") == "running" and kwargs.get("sync_returned"):
+            # The worker lands the result between the `current` read and the
+            # update: from here on the CAS must fail.
+            seen_ids.append(task_id)
+            release.set()
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                task = mcp._DELEGATE.read_task(task_id)
+                if task and task.get("status") == "done":
+                    break
+                time.sleep(0.01)
+            assert real_update(task_id, **kwargs) is None
+            return None
+        return real_update(task_id, **kwargs)
+
+    monkeypatch.setattr(mcp._DELEGATE, "update_task", _racing_update)
+    out = mcp._tool_delegate_subagent({"goal": "boundary job", "wait_seconds": 0.1})
+
+    assert out == "boundary result"
+    assert seen_ids, "the async CAS was never attempted"
+    stored = mcp._DELEGATE.read_task(seen_ids[0])
+    assert stored["status"] == "done"
+    # no wake was scheduled: the caller already got the result inline
+    assert stored["wake_status"] == "none"
+
+
+def test_update_task_wake_generation_guards_stale_reclaim(monkeypatch, tmp_path):
+    """A stale in_progress wake may only be re-claimed once: the claim has to
+    present the wake_updated_at it read, even though the status stays
+    in_progress."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    task = delegate_tasks.create_task(goal="stale wake", deliver_target="telegram:42")
+    stale_at = time.time() - 3600
+    delegate_tasks.finish_task(task["task_id"], status="done", result="late")
+    delegate_tasks.update_task(task["task_id"], wake_status="in_progress", wake_updated_at=stale_at)
+
+    # wrong generation -> lost race
+    assert (
+        delegate_tasks.update_task(
+            task["task_id"],
+            expect_wake_status="in_progress",
+            expect_wake_updated_at=stale_at + 5,
+            wake_status="in_progress",
+            wake_updated_at=time.time(),
+        )
+        is None
+    )
+    # the generation we saw -> claim wins
+    claimed = delegate_tasks.update_task(
+        task["task_id"],
+        expect_wake_status="in_progress",
+        expect_wake_updated_at=stale_at,
+        wake_status="in_progress",
+        wake_updated_at=time.time(),
+    )
+    assert claimed is not None and claimed["wake_updated_at"] != stale_at
+    # a second watcher holding the same snapshot can no longer claim it
+    assert (
+        delegate_tasks.update_task(
+            task["task_id"],
+            expect_wake_status="in_progress",
+            expect_wake_updated_at=stale_at,
+            wake_status="in_progress",
+            wake_updated_at=time.time(),
+        )
+        is None
+    )
+
+
+def test_dispatch_delegate_wake_stale_claim_wakes_once(monkeypatch, tmp_path):
+    """Two watchers that both observed the same stale in_progress task must not
+    wake agy twice."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    stale_at = time.time() - 3600
+    delegate_tasks.update_task(task["task_id"], wake_status="in_progress", wake_updated_at=stale_at)
+    snapshot = delegate_tasks.read_task(task["task_id"])
+    assert snapshot is not None and snapshot["wake_status"] == "in_progress"
+
+    gate = threading.Event()
+    delivered: list[tuple[str, str]] = []
+    outcomes: list[str] = []
+
+    class _SlowClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            gate.wait(10)
+            return "acp-1"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="woke once")
+
+    def _deliver(target, text):
+        delivered.append((target, text))
+        return True, ""
+
+    def _first_watcher():
+        outcomes.append(
+            agy_backend._dispatch_delegate_wake(
+                snapshot,
+                get_client=lambda: _SlowClient(),
+                deliver=_deliver,
+                acp_session_lookup=lambda sid: "acp-1",
+            )
+        )
+
+    first = threading.Thread(target=_first_watcher, daemon=True)
+    first.start()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        live = delegate_tasks.read_task(task["task_id"])
+        if live and live.get("wake_updated_at") != stale_at:
+            break
+        time.sleep(0.01)
+
+    second = agy_backend._dispatch_delegate_wake(
+        snapshot,
+        get_client=lambda: pytest.fail("stale duplicate claim must not wake agy"),
+        deliver=_deliver,
+        acp_session_lookup=lambda sid: "acp-1",
+    )
+    assert second == "skipped"
+
+    gate.set()
+    first.join(15)
+    assert outcomes == ["delivered"]
+    assert len(delivered) == 1
+    final = delegate_tasks.read_task(task["task_id"])
+    assert final is not None and final["wake_status"] == "delivered"
+
+
+def test_mcp_dispatch_reports_handler_exception_as_jsonrpc_error(monkeypatch, caplog):
+    """A handler that raises must still answer the request (-32603), otherwise
+    the response Future swallows the error and agy blocks until timeout."""
+    from plugins.agent_backend.agy_acp import hermes_mcp_server as mcp
+
+    def _boom(args):
+        raise RuntimeError("handler exploded")
+
+    monkeypatch.setitem(mcp._HANDLERS, "hermes_boom", _boom)
+    out = io.StringIO()
+    with caplog.at_level(logging.ERROR, logger=mcp.__name__):
+        mcp._dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "hermes_boom", "arguments": {}},
+            },
+            out,
+        )
+
+    resp = json.loads(out.getvalue())
+    assert resp["jsonrpc"] == "2.0"
+    assert resp["id"] == 11
+    assert resp["error"]["code"] == -32603
+    assert "result" not in resp
+    logged = [r for r in caplog.records if r.levelno == logging.ERROR and r.exc_info]
+    assert logged, "the handler exception must be logged with a traceback"
+
+
+def test_mcp_dispatch_still_writes_normal_responses():
+    from plugins.agent_backend.agy_acp import hermes_mcp_server as mcp
+
+    out = io.StringIO()
+    mcp._dispatch({"jsonrpc": "2.0", "id": 3, "method": "ping"}, out)
+    resp = json.loads(out.getvalue())
+    assert resp == {"jsonrpc": "2.0", "id": 3, "result": {}}
+
+    # notifications produce no output at all
+    out2 = io.StringIO()
+    mcp._dispatch({"jsonrpc": "2.0", "method": "notifications/initialized"}, out2)
+    assert out2.getvalue() == ""

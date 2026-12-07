@@ -6,12 +6,15 @@ import contextlib
 import importlib.util
 import io
 import json
+import logging
 import os
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator, TextIO
+
+logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -463,13 +466,25 @@ def _tool_delegate_subagent(args: dict[str, Any]) -> str:
         return f"Error running Hermes native subagent: {current.get('error') or 'unknown error'}"
 
     # Timed out: mark it as async so the gateway watcher pushes the result back.
-    _DELEGATE.update_task(
+    claimed = _DELEGATE.update_task(
         task_id,
         expect_status="running",
         sync_returned=True,
         wake_status="pending",
         wake_updated_at=time.time(),
     )
+    if claimed is None:
+        # Lost the race: the worker finished between our read and the CAS.
+        # Returning running_async here would strand a result nobody wakes for,
+        # so re-read and inline anything that already finished.
+        latest = _DELEGATE.read_task(task_id) or {}
+        if latest.get("status") == "done":
+            return str(latest.get("result") or "(subagent produced no text output)")
+        if latest.get("status") == "error":
+            return f"Error running Hermes native subagent: {latest.get('error') or 'unknown error'}"
+        current = latest or current
+    else:
+        current = claimed
     return _async_payload(current or task, elapsed)
 
 
@@ -943,19 +958,41 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
+def _dispatch(req: Any, mcp_out: Any, write_lock: threading.Lock | None = None) -> None:
+    """Handle one request and write its response.
+
+    A tool handler that raises must still produce a JSON-RPC error reply: the
+    response Future would otherwise swallow the exception and ``agy`` would sit
+    on a call that never answers until its turn timeout.
+    """
+    try:
+        resp = _handle_request(req)
+    except Exception:
+        req_method = req.get("method") if isinstance(req, dict) else None
+        req_id = req.get("id") if isinstance(req, dict) else None
+        logger.exception("hermes-bridge: unhandled error while handling %r", req_method)
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32603, "message": "Internal error while handling request"},
+        }
+    if resp is None:
+        return
+    line_out = json.dumps(resp, ensure_ascii=False) + "\n"
+    if write_lock is not None:
+        with write_lock:
+            mcp_out.write(line_out)
+            mcp_out.flush()
+    else:
+        mcp_out.write(line_out)
+        mcp_out.flush()
+
+
 def main() -> None:
     import concurrent.futures
     import threading
 
     write_lock = threading.Lock()
-
-    def _dispatch(req: dict[str, Any], mcp_out: Any) -> None:
-        resp = _handle_request(req)
-        if resp is not None:
-            line_out = json.dumps(resp, ensure_ascii=False) + "\n"
-            with write_lock:
-                mcp_out.write(line_out)
-                mcp_out.flush()
 
     with _isolated_mcp_stdout() as mcp_out:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -967,7 +1004,7 @@ def main() -> None:
                     req = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                pool.submit(_dispatch, req, mcp_out)
+                pool.submit(_dispatch, req, mcp_out, write_lock)
 
 
 if __name__ == "__main__":

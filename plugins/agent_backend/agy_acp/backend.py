@@ -433,6 +433,9 @@ def _dispatch_delegate_wake(
     claimed = store.update_task(
         task_id,
         expect_wake_status=str(task.get("wake_status") or "pending"),
+        # Stale in_progress -> in_progress re-claims must also match the wake
+        # timestamp we observed, or every watcher would re-claim the same task.
+        expect_wake_updated_at=task.get("wake_updated_at"),
         wake_status="in_progress",
         wake_updated_at=time.time(),
     )
