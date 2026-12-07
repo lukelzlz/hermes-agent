@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from agent.agent_backend import AgentBackend
 from agent.memory_context import build_memory_context_block
@@ -277,13 +278,27 @@ def _build_slim_system_context(
 
 _WAKE_LOCK = threading.Lock()
 _WAKE_THREAD: Optional[threading.Thread] = None
+_WAKE_STOP = threading.Event()
 _WAKE_INTERVAL_SECONDS = 3.0
 _WAKE_MAX_ATTEMPTS = 3
 _WAKE_TURN_TIMEOUT_CAP = 300.0
 _WAKE_PROMPT_RESULT_CHARS = 12000
+#: How long a wake waits for the user turn lock before re-queueing itself.
+_SESSION_BUSY_TIMEOUT_SECONDS = 10.0
 _LAST_CLIENT_CFG: Optional[AcpClientConfig] = None
 
-_SESSION_LOCKS: dict[str, threading.Lock] = {}
+# Ref-counted per-session turn locks.  Entries are dropped as soon as the last
+# holder releases, so a long-lived gateway does not accumulate one Lock per
+# session it has ever seen.
+class _SessionLockEntry:
+    __slots__ = ("lock", "holders")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.holders = 0
+
+
+_SESSION_LOCKS: dict[str, _SessionLockEntry] = {}
 _SESSION_LOCKS_GUARD = threading.Lock()
 
 
@@ -293,15 +308,42 @@ def _delegate_store() -> Any:
     return delegate_tasks
 
 
-def _session_turn_lock(hermes_session_id: str) -> threading.Lock:
-    """One lock per Hermes session: a wake turn must never interleave with a user turn."""
-    key = hermes_session_id or "_anonymous"
+@contextlib.contextmanager
+def _session_turn_guard(
+    hermes_session_id: str, *, timeout: Optional[float] = None
+) -> Iterator[bool]:
+    """Serialise agy turns for one Hermes session (user turn vs delegate wake).
+
+    Yields ``True`` when the guard is held, ``False`` when ``timeout`` expired
+    first.  Sessions without an id run unguarded: there is no shared ACP session
+    to serialise against (a wake can only resume a session that has an id), and
+    reusing one global ``"_anonymous"`` lock would block unrelated CLI turns
+    behind each other.
+    """
+    if not hermes_session_id:
+        yield True
+        return
     with _SESSION_LOCKS_GUARD:
-        lock = _SESSION_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _SESSION_LOCKS[key] = lock
-        return lock
+        entry = _SESSION_LOCKS.get(hermes_session_id)
+        if entry is None:
+            entry = _SessionLockEntry()
+            _SESSION_LOCKS[hermes_session_id] = entry
+        entry.holders += 1
+    lock = entry.lock
+    acquired = False
+    try:
+        if timeout is None:
+            acquired = lock.acquire()
+        else:
+            acquired = lock.acquire(timeout=max(0.0, float(timeout)))
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+        with _SESSION_LOCKS_GUARD:
+            entry.holders -= 1
+            if entry.holders <= 0 and _SESSION_LOCKS.get(hermes_session_id) is entry:
+                _SESSION_LOCKS.pop(hermes_session_id, None)
 
 
 def _wake_prompt_text(task: Mapping[str, Any]) -> str:
@@ -340,6 +382,9 @@ def _fallback_message(task: Mapping[str, Any], body: str) -> str:
 def _deliver_delegate_text(target: str, text: str) -> tuple[bool, str]:
     """Send a plain message to the originating chat through the gateway send tool."""
     if not target:
+        logger.warning(
+            "delegate wake result cannot be delivered: originating session has no chat target (CLI/terminal)"
+        )
         return False, "no deliver target (session is not a chat platform)"
     try:
         from gateway.outbound.send import send_message_tool
@@ -375,11 +420,23 @@ def _finish_wake(
     response: str = "",
     error: str = "",
 ) -> None:
-    _delegate_store().update_task(
+    """Record the terminal wake state, clearing stale fields from earlier attempts.
+
+    A successful retry must not keep the ``wake_error`` written by the failed
+    attempt (or a stale ``wake_response``) — :data:`delegate_tasks.CLEAR` is the
+    only way to write ``None`` through ``update_task``'s sparse patch.
+    """
+    store = _delegate_store()
+    clear = store.CLEAR
+    if wake_status == "failed":
+        logger.warning("delegate wake for %s failed: %s", task_id, error or "unknown error")
+    elif error:
+        logger.info("delegate wake for %s fell back to direct delivery (%s)", task_id, error)
+    store.update_task(
         task_id,
         wake_status=wake_status,
-        wake_response=(response or None),
-        wake_error=(error or None),
+        wake_response=(response or clear),
+        wake_error=(error or clear),
         wake_updated_at=time.time(),
     )
 
@@ -486,41 +543,49 @@ def _dispatch_delegate_wake(
     cwd = str(task.get("cwd") or "") or str(resolve_agent_cwd() or os.getcwd())
     prompt_blocks = [{"type": "text", "text": _wake_prompt_text(task)}]
 
-    lock = _session_turn_lock(hermes_sid)
-    if not lock.acquire(timeout=10.0):
-        store.update_task(
-            task_id,
-            wake_status="pending",
-            wake_error="session busy (user turn running); will retry",
-            wake_updated_at=time.time(),
-        )
-        return "deferred"
-
-    try:
-        async def _wake() -> Any:
-            sid = await client.create_or_resume_session(
-                cwd=cwd,
-                mcp_servers=mcp_servers,
-                resume_session_id=acp_sid,
+    with _session_turn_guard(hermes_sid, timeout=_SESSION_BUSY_TIMEOUT_SECONDS) as acquired:
+        if not acquired:
+            store.update_task(
+                task_id,
+                wake_status="pending",
+                wake_error="session busy (user turn running); will retry",
+                wake_updated_at=time.time(),
             )
-            return await client.run_prompt(session_id=sid, prompt_blocks=prompt_blocks)
-
-        future = get_loop_thread().submit_future(_wake())
+            return "deferred"
         try:
-            turn = future.result(timeout=wake_timeout + 30.0)
-        except Exception as exc:
-            future.cancel()
-            try:
-                get_loop_thread().submit(
-                    client.notify("session/cancel", {"sessionId": acp_sid}), timeout=5.0
+            async def _wake() -> Any:
+                sid = await client.create_or_resume_session(
+                    cwd=cwd,
+                    mcp_servers=mcp_servers,
+                    resume_session_id=acp_sid,
                 )
-            except Exception:
-                logger.debug("delegate wake cancel failed", exc_info=True)
-            raise exc
-    except Exception as exc:
-        return _requeue_or_fallback(task, raw_text=raw_text, target=target, deliver=deliver_fn, error=f"wake turn: {exc}")
-    finally:
-        lock.release()
+                return await client.run_prompt(session_id=sid, prompt_blocks=prompt_blocks)
+
+            future = get_loop_thread().submit_future(_wake())
+            try:
+                turn = future.result(timeout=wake_timeout + 30.0)
+            except Exception as exc:
+                future.cancel()
+                try:
+                    get_loop_thread().submit(
+                        client.notify("session/cancel", {"sessionId": acp_sid}), timeout=5.0
+                    )
+                except Exception:
+                    logger.debug("delegate wake cancel failed", exc_info=True)
+                raise exc
+        except Exception as exc:
+            return _requeue_or_fallback(
+                task, raw_text=raw_text, target=target, deliver=deliver_fn, error=f"wake turn: {exc}"
+            )
+
+    # ``create_or_resume_session`` may hand back a different ACP id (fresh
+    # session, or agy rotated it): keep the Hermes -> ACP map current so the
+    # next wake resumes the conversation the user actually continued.
+    if hermes_sid and getattr(turn, "session_id", None):
+        try:
+            _save_acp_session_id(Path(get_hermes_home()), hermes_sid, str(turn.session_id))
+        except Exception:
+            logger.debug("failed to persist ACP session id after wake", exc_info=True)
 
     final_text = str(getattr(turn, "final_response", "") or "").strip()
     turn_error = getattr(turn, "error", None)
@@ -558,35 +623,94 @@ def _dispatch_delegate_wake(
 
 def _delegate_wake_loop() -> None:
     store = _delegate_store()
-    while True:
+    while not _WAKE_STOP.is_set():
         try:
             for task in store.pending_wakes():
+                if _WAKE_STOP.is_set():
+                    break
                 try:
                     _dispatch_delegate_wake(task)
                 except Exception:
                     logger.debug("delegate wake dispatch raised", exc_info=True)
         except Exception:
             logger.debug("delegate wake scan raised", exc_info=True)
-        time.sleep(_WAKE_INTERVAL_SECONDS)
+        _WAKE_STOP.wait(_WAKE_INTERVAL_SECONDS)
 
 
-def _start_delegate_wake_watcher() -> None:
-    """Start the daemon that pushes finished delegate results back into agy."""
+def _wake_watcher_enabled() -> bool:
+    return os.environ.get("HERMES_AGY_DELEGATE_WAKE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _wake_backend_active() -> bool:
+    """True inside a gateway process that has ``agy-acp`` configured.
+
+    The watcher claims tasks before waking agy; a short-lived ``hermes`` CLI
+    process merely discovering plugins must not claim one and then exit, or the
+    task sits in ``in_progress`` until :data:`delegate_tasks.WAKE_STALE_SECONDS`
+    expires.  ``gateway/run.py`` sets ``_HERMES_GATEWAY=1`` before plugin
+    discovery, so the marker is a reliable boundary.
+    """
+    if os.environ.get("_HERMES_GATEWAY") != "1":
+        return False
+    try:
+        from agent.agent_backend_registry import configured_backend
+
+        return configured_backend() == "agy-acp"
+    except Exception:
+        logger.debug("could not resolve the configured agent backend", exc_info=True)
+        return False
+
+
+def _start_delegate_wake_watcher() -> bool:
+    """Start the daemon that pushes finished delegate results back into agy.
+
+    Called when the backend object is constructed (plugin registration at
+    gateway startup) and again from :meth:`AgyAcpBackend.run_turn`; both paths
+    are idempotent.  Without the early start, a gateway restart leaves finished
+    ``running_async`` tasks un-woken until the user happens to send a message.
+    """
     global _WAKE_THREAD
-    if os.environ.get("HERMES_AGY_DELEGATE_WAKE", "1").strip() in ("0", "false", "no"):
-        return
+    if not _wake_watcher_enabled():
+        return False
     with _WAKE_LOCK:
         if _WAKE_THREAD is not None and _WAKE_THREAD.is_alive():
-            return
+            return False
+        _WAKE_STOP.clear()
         _WAKE_THREAD = threading.Thread(
             target=_delegate_wake_loop, name="agy-acp-delegate-wake", daemon=True
         )
         _WAKE_THREAD.start()
         logger.info("agy-acp delegate wake watcher started")
+        return True
+
+
+def _stop_delegate_wake_watcher(*, join_timeout: float = 5.0) -> None:
+    """Stop the watcher thread (tests / reload).  Safe to call when not running."""
+    global _WAKE_THREAD
+    with _WAKE_LOCK:
+        thread = _WAKE_THREAD
+        _WAKE_THREAD = None
+        _WAKE_STOP.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(join_timeout)
 
 
 class AgyAcpBackend(AgentBackend):
     """Execute Hermes turns via Google Antigravity ``agy acp``."""
+
+    def __init__(self) -> None:
+        # Plugin registration happens during gateway startup, so this is the
+        # earliest point where the process can notice finished delegate tasks
+        # left behind by a previous gateway run.  Only start it when this
+        # backend is actually selected, so a native-backend process that merely
+        # discovered all bundled plugins never spawns a watcher.
+        if _wake_backend_active():
+            _start_delegate_wake_watcher()
 
     @property
     def name(self) -> str:
@@ -805,7 +929,7 @@ class AgyAcpBackend(AgentBackend):
 
         timeout = (client_cfg.turn_timeout + 30.0) if client_cfg.turn_timeout > 0 else None
         # One turn at a time per session: the delegate-wake watcher may also drive agy.
-        with _session_turn_lock(hermes_sid):
+        with _session_turn_guard(hermes_sid):
             turn = loop_thread.submit(_execute(), timeout=timeout)
 
         if turn.interrupted and callable(getattr(agent, "clear_interrupt", None)):

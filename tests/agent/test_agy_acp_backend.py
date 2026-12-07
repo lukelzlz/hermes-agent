@@ -672,3 +672,275 @@ def test_mcp_dispatch_still_writes_normal_responses():
     out2 = io.StringIO()
     mcp._dispatch({"jsonrpc": "2.0", "method": "notifications/initialized"}, out2)
     assert out2.getvalue() == ""
+
+
+# ---------------------------------------------------------------------------
+# wake delivery: clearing stale fields, session locks, startup watcher
+# ---------------------------------------------------------------------------
+
+
+def test_update_task_clear_sentinel_sets_field_back_to_none(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    task = delegate_tasks.create_task(goal="clear me")
+    task_id = task["task_id"]
+    delegate_tasks.update_task(task_id, wake_error="boom", wake_response="old answer")
+    assert delegate_tasks.read_task(task_id)["wake_error"] == "boom"
+
+    # sparse patch: plain None still means "leave the field alone"
+    delegate_tasks.update_task(task_id, wake_error=None)
+    assert delegate_tasks.read_task(task_id)["wake_error"] == "boom"
+
+    # CLEAR is the explicit way to write None back
+    delegate_tasks.update_task(task_id, wake_error=delegate_tasks.CLEAR)
+    stored = delegate_tasks.read_task(task_id)
+    assert stored["wake_error"] is None
+    assert stored["wake_response"] == "old answer"
+
+
+def test_wake_retry_then_success_clears_stale_wake_error(monkeypatch, tmp_path):
+    """A failed wake attempt writes wake_error; the successful retry must clear it."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    class _BrokenClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            raise RuntimeError("agy is gone")
+
+    class _GoodClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            return "acp-1"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="recovered answer")
+
+    delivered: list[tuple[str, str]] = []
+
+    def _deliver(target, text):
+        delivered.append((target, text))
+        return True, ""
+
+    first = agy_backend._dispatch_delegate_wake(
+        delegate_tasks.read_task(task["task_id"]),
+        get_client=lambda: _BrokenClient(),
+        deliver=_deliver,
+        acp_session_lookup=lambda sid: "acp-1",
+    )
+    assert first == "deferred"
+    failed = delegate_tasks.read_task(task["task_id"])
+    assert failed["wake_status"] == "pending"
+    assert "wake turn" in failed["wake_error"]
+
+    second = agy_backend._dispatch_delegate_wake(
+        delegate_tasks.read_task(task["task_id"]),
+        get_client=lambda: _GoodClient(),
+        deliver=_deliver,
+        acp_session_lookup=lambda sid: "acp-1",
+    )
+    assert second == "delivered"
+    stored = delegate_tasks.read_task(task["task_id"])
+    assert stored["wake_status"] == "delivered"
+    assert stored["wake_response"] == "recovered answer"
+    assert stored["wake_error"] is None, "success must not keep the retry's stale error"
+    assert delivered == [("telegram:42", "recovered answer")]
+
+
+def test_session_guard_does_not_block_sessions_without_id():
+    """No session id must not funnel every turn through one global lock."""
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+
+    entered = threading.Barrier(2, timeout=5)
+    results: list[bool] = []
+
+    def _worker():
+        with agy_backend._session_turn_guard("") as acquired:
+            results.append(acquired)
+            entered.wait(timeout=5)
+
+    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+
+    # If both had shared one lock, the barrier would time out in the first one.
+    assert results == [True, True]
+    assert not agy_backend._SESSION_LOCKS
+
+
+def test_session_guard_serialises_same_session_and_prunes_entries():
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+
+    with agy_backend._session_turn_guard("s-lock") as acquired:
+        assert acquired is True
+        with agy_backend._session_turn_guard("s-lock", timeout=0.05) as second:
+            assert second is False
+    assert not agy_backend._SESSION_LOCKS, "lock registry must not leak released sessions"
+
+    with agy_backend._session_turn_guard("s-lock") as acquired:
+        assert acquired is True
+    assert not agy_backend._SESSION_LOCKS
+
+
+def test_dispatch_wake_defers_without_blocking_when_session_busy(monkeypatch, tmp_path):
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    prompts: list[str] = []
+
+    class _Client:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            return "acp-1"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            prompts.append(prompt_blocks[0]["text"])
+            raise AssertionError("must not run while the user turn holds the session")
+
+    monkeypatch.setattr(agy_backend, "_SESSION_BUSY_TIMEOUT_SECONDS", 0.05)
+
+    with agy_backend._session_turn_guard("s-wake"):
+        outcome = agy_backend._dispatch_delegate_wake(
+            task,
+            get_client=lambda: _Client(),
+            deliver=lambda target, text: (True, ""),
+            acp_session_lookup=lambda sid: "acp-1",
+        )
+
+    assert outcome == "deferred"
+    assert prompts == []
+    stored = delegate_tasks.read_task(task["task_id"])
+    assert stored["wake_status"] == "pending"
+    assert "session busy" in stored["wake_error"]
+    assert not agy_backend._SESSION_LOCKS
+
+
+def test_wake_watcher_starts_at_backend_init_and_picks_up_pending(monkeypatch, tmp_path):
+    """A restart must resume pending wakes without waiting for the first user turn."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
+
+    agy_backend._stop_delegate_wake_watcher()
+    seen: list[str] = []
+    monkeypatch.setattr(
+        agy_backend,
+        "_dispatch_delegate_wake",
+        lambda t: (seen.append(str(t.get("task_id"))), "skipped")[1],
+    )
+    monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
+    monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "1")
+    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    monkeypatch.setattr(agy_backend, "_WAKE_INTERVAL_SECONDS", 0.05)
+
+    try:
+        AgyAcpBackend()
+        first_thread = agy_backend._WAKE_THREAD
+        assert first_thread is not None and first_thread.is_alive()
+        # constructing a second backend must not spawn a duplicate watcher
+        AgyAcpBackend()
+        assert agy_backend._WAKE_THREAD is first_thread
+
+        deadline = time.time() + 5
+        while time.time() < deadline and task["task_id"] not in seen:
+            time.sleep(0.02)
+        assert task["task_id"] in seen, "the watcher started at init never scanned pending wakes"
+    finally:
+        agy_backend._stop_delegate_wake_watcher()
+
+
+def test_wake_watcher_respects_disable_env(monkeypatch, tmp_path):
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
+
+    agy_backend._stop_delegate_wake_watcher()
+    monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
+    monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "0")
+    monkeypatch.setenv("_HERMES_GATEWAY", "1")
+    try:
+        AgyAcpBackend()
+        assert agy_backend._WAKE_THREAD is None
+    finally:
+        agy_backend._stop_delegate_wake_watcher()
+
+
+def test_wake_watcher_does_not_start_outside_the_gateway(monkeypatch, tmp_path):
+    """A one-off CLI process must not claim a wake and die mid-flight."""
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.backend import AgyAcpBackend
+
+    agy_backend._stop_delegate_wake_watcher()
+    monkeypatch.setenv("HERMES_AGENT_BACKEND", "agy-acp")
+    monkeypatch.setenv("HERMES_AGY_DELEGATE_WAKE", "1")
+    monkeypatch.delenv("_HERMES_GATEWAY", raising=False)
+    try:
+        AgyAcpBackend()
+        assert agy_backend._WAKE_THREAD is None
+    finally:
+        agy_backend._stop_delegate_wake_watcher()
+
+
+def test_cli_wake_without_deliver_target_is_logged_and_visible(monkeypatch, tmp_path, caplog):
+    """A non-chat session has nowhere to deliver; the failure must be in the log
+    and readable through hermes_delegate_status, not silently dropped."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+
+    delegate_tasks.update_task(task["task_id"], deliver_target="", platform="cli", chat_id="")
+
+    with caplog.at_level(logging.WARNING, logger=agy_backend.logger.name):
+        ok, err = agy_backend._deliver_delegate_text("", "hello")
+        assert ok is False and "no deliver target" in err
+
+        outcome = agy_backend._dispatch_delegate_wake(
+            delegate_tasks.read_task(task["task_id"]),
+            get_client=lambda: pytest.fail("no ACP session -> must not spawn a client"),
+            acp_session_lookup=lambda sid: None,
+        )
+
+    assert outcome == "failed"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("cannot be delivered" in m for m in warnings)
+    assert any(task["task_id"] in m for m in warnings)
+
+    stored = delegate_tasks.read_task(task["task_id"])
+    assert stored["wake_status"] == "failed"
+    view = delegate_tasks.public_view(stored)
+    assert "no deliver target" in view["wake_error"]
+
+
+def test_wake_persists_resumed_acp_session_id(monkeypatch, tmp_path):
+    """The wake may re-open the ACP session under a new id; keep the map current."""
+    task = _finished_task(tmp_path, monkeypatch)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    agy_backend._save_acp_session_id(tmp_path, "s-wake", "acp-old")
+
+    class _Client:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **_kw):
+            return "acp-new"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="fine")
+
+    outcome = agy_backend._dispatch_delegate_wake(
+        task,
+        get_client=lambda: _Client(),
+        deliver=lambda target, text: (True, ""),
+        acp_session_lookup=lambda sid: "acp-old",
+    )
+    assert outcome == "delivered"
+    assert agy_backend._load_acp_session_id(tmp_path, "s-wake") == "acp-new"

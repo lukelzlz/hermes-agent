@@ -48,6 +48,12 @@ WAKE_STALE_SECONDS = 600
 
 _LOCAL_LOCK = threading.Lock()
 
+#: Pass as a field value to :func:`update_task` to set that field back to
+#: ``None``.  Plain ``None`` means "leave this field alone" (a sparse patch),
+#: so a caller that recovers from an earlier error could otherwise never clear
+#: the stale error text it wrote on the failed attempt.
+CLEAR = object()
+
 
 def hermes_home() -> Path:
     raw = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
@@ -175,9 +181,18 @@ def update_task(
     ``in_progress`` wake must present the exact ``wake_updated_at`` it saw, so
     only one watcher can re-claim it even though the status stays
     ``in_progress``.
+
+    ``None`` field values are ignored (sparse patch); pass :data:`CLEAR` to set
+    a field back to ``None``.
     """
     if not is_valid_task_id(task_id):
         return None
+    patch: dict[str, Any] = {}
+    for key, value in fields.items():
+        if value is CLEAR:
+            patch[key] = None
+        elif value is not None:
+            patch[key] = value
     with _locked():
         task = read_task(task_id)
         if task is None:
@@ -190,7 +205,7 @@ def update_task(
             seen = task.get("wake_updated_at")
             if not isinstance(seen, (int, float)) or abs(float(seen) - float(expect_wake_updated_at)) > 1e-6:
                 return None
-        task.update({k: v for k, v in fields.items() if v is not None})
+        task.update(patch)
         task["updated_at"] = time.time()
         _write_atomic(task_path(task_id), task)
         return task
