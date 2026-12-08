@@ -248,37 +248,14 @@ def _agents_delegation_lines(d: dict) -> list[str]:
     return lines
 
 
-def _usage_agent_stats_lines(agent) -> list[str]:
-    """/usage session block for a live agent: rate limits, token breakdown (matches the CLI),
-    context window and compression count."""
-    lines: list[str] = []
+def _usage_rate_limit_lines(agent) -> list[str]:
+    """/usage quota section for a live agent: only its provider rate-limit state (the token
+    breakdown, model name and context figures live on /status and /context, not here)."""
     rl_state = agent.get_rate_limit_state()
-    if rl_state and rl_state.has_data:
-        from agent.rate_limit_tracker import format_rate_limit_compact
-        lines += [t("gateway.usage.rate_limits", state=format_rate_limit_compact(rl_state)), ""]
-    lines += [
-        t("gateway.usage.header_session"),
-        t("gateway.usage.label_model", model=agent.model) + _fallback_suffix(agent, _clean_str(agent.model)),
-        t("gateway.usage.label_input_tokens", count=_fmt(_n(agent, "session_input_tokens"))),
-        t("gateway.usage.label_output_tokens", count=_fmt(_n(agent, "session_output_tokens"))),
-        t("gateway.usage.label_total", count=_fmt(agent.session_total_tokens)),
-        t("gateway.usage.label_api_calls", count=agent.session_api_calls),
-    ]
-    ctx = agent.context_compressor
-    if ctx.last_prompt_tokens > 0:
-        pct = _pct(ctx.last_prompt_tokens, ctx.context_length)
-        from agent.context_breakdown import context_display_source
-        from agent.context_pin import agent_context_suffix
-        mark = "~" if context_display_source(ctx) != "provider_usage" else ""
-        lines.append(t("gateway.usage.label_context", used=mark + _fmt(ctx.last_prompt_tokens),
-                       total=_fmt(ctx.context_length), pct=f"{mark}{pct:.0f}") + agent_context_suffix(agent))
-    if ctx.compression_count:
-        lines.append(t("gateway.usage.label_compressions", count=ctx.compression_count))
-    from agent.prompt_cache_clock import render_prompt_cache_state
-    from gateway.session_usage import safe_warm_until
-    if state := render_prompt_cache_state(safe_warm_until(agent)):
-        lines.append(t("gateway.usage.label_prompt_cache", state=state))
-    return lines
+    if not (rl_state and rl_state.has_data):
+        return []
+    from agent.rate_limit_tracker import format_rate_limit_compact
+    return [t("gateway.usage.rate_limits", state=format_rate_limit_compact(rl_state)), ""]
 
 
 def _capped_rows(items: list, render) -> list[str]:
@@ -347,7 +324,10 @@ class GatewayStatusCommandsMixin:
         lines += [t("gateway.status.created", timestamp=fields["created"]),
                   t("gateway.status.last_activity", timestamp=fields["last_activity"])]
         fallback = _fallback_suffix(status_agent, fields["model"])
-        if fields["model"] and fields["provider"]:
+        backend_lines = self._status_backend_lines(source, status_agent, fields["model"], fields["provider"])
+        if backend_lines:
+            lines += backend_lines
+        elif fields["model"] and fields["provider"]:
             lines.append(t("gateway.status.model_provider", model=fields["model"], provider=fields["provider"]) + fallback)
         elif fields["model"]:
             lines.append(t("gateway.status.model", model=fields["model"]) + fallback)
@@ -421,6 +401,50 @@ class GatewayStatusCommandsMixin:
             return "", ""
         # The agent records its runtime provider as the usage row's billing_provider.
         return _clean_str(model), _clean_str(runtime.get("provider"))
+
+    def _status_backend_lines(self, source, agent, model_name: str, provider_name: str) -> list[str]:
+        """主代理/子代理 route lines when turns run on an external agent backend.
+
+        The Hermes agent object keeps the model its *own* LLM calls use (auxiliary work and
+        subagents), while the conversation itself runs on the backend's configured model. Under
+        ``agent.backend: agy-acp`` a single ``Model:`` line naming the Hermes model reads as if
+        the chat were on it, so both routes are named. Empty for the native loop: the caller
+        then renders the plain model line.
+        """
+        try:
+            from agent.agent_backend_registry import BUILTIN_BACKENDS, configured_backend
+            from gateway.run import _load_gateway_config
+            with self._profile_scope_for_source(source):
+                user_config = _load_gateway_config() or {}
+            backend = configured_backend(agent, user_config)
+            if not backend or backend in BUILTIN_BACKENDS:
+                return []
+            # ``AgentBackend.settings`` reads exactly ``agent.backends.<name>``; read it here so a
+            # /status never has to import or availability-check the backend plugin.
+            agent_cfg = user_config.get("agent") if isinstance(user_config, dict) else None
+            backends = agent_cfg.get("backends") if isinstance(agent_cfg, dict) else None
+            settings = backends.get(backend) if isinstance(backends, dict) else None
+            settings = settings if isinstance(settings, dict) else {}
+        except Exception:  # health: allow BLE001 -- /status is fail-open; the model line still renders
+            logger.debug("/status could not resolve the agent backend", exc_info=True)
+            return []
+        backend_model = _clean_str(settings.get("model"))
+        lines = [t("gateway.status.agent_backend_model", backend=backend, model=backend_model)
+                 if backend_model else t("gateway.status.agent_backend", backend=backend)]
+        # Subagents keep the built-in Hermes loop; their model is delegation.model, else the
+        # profile's default model, with the provider delegation.provider overrides.
+        delegation = user_config.get("delegation") if isinstance(user_config, dict) else None
+        delegation = delegation if isinstance(delegation, dict) else {}
+        model_cfg = user_config.get("model") if isinstance(user_config, dict) else None
+        default_model = _clean_str(model_cfg.get("default")) if isinstance(model_cfg, dict) else ""
+        sub_model = _clean_str(delegation.get("model")) or default_model or _clean_str(model_name)
+        sub_provider = _clean_str(delegation.get("provider")) or _clean_str(provider_name)
+        if sub_model:
+            lines.append(t("gateway.status.subagents", loop="native", model=sub_model)
+                         + (f" ({sub_provider})" if sub_provider else ""))
+        else:
+            lines.append(t("gateway.status.subagents_inherit", loop="native"))
+        return lines
 
     async def _status_session_db_facts(self, session_id: str):
         """``(title, session_row, db_total_tokens, persisted_route)`` for /status; each fail-open.
@@ -686,8 +710,9 @@ class GatewayStatusCommandsMixin:
             return []
 
     async def _handle_usage_command(self, event: MessageEvent) -> str:
-        """Handle /usage -- token usage for the current session (live or cached agent) plus
-        account/credit blocks; ``/usage reset [--force]`` redeems a banked Codex reset credit."""
+        """Handle /usage -- the quota view: provider quota windows (with a linear burn forecast),
+        account limits, rate limits and credits. Session token/model/context figures live on
+        /status and /context. ``/usage reset [--force]`` redeems a banked Codex reset credit."""
         source = event.source
         session_key = self._session_key_for_source(source)
         raw_args = event.get_command_args().strip()
@@ -756,40 +781,18 @@ class GatewayStatusCommandsMixin:
         from agent.plan_limits import portal_wording
         credits_lines = [portal_wording(line) for line in credits_lines]
 
-        def _with_account_blocks(lines: list[str]) -> str:
-            # Each block is preceded by a blank divider only when something precedes it.
-            for block in (quota_lines, account_lines, credits_lines):
-                if block:
-                    if lines:
-                        lines.append("")
-                    lines.extend(block)
-            return "\n".join(lines)
-        if agent and hasattr(agent, "session_total_tokens") and agent.session_api_calls > 0:
-            lines = _usage_agent_stats_lines(agent)
-            # Per-category breakdown (chars/4 estimate, same engine as the desktop popover): prompt
-            # / tools / skills / memory off the live agent, conversation from the transcript.
-            breakdown_lines = await asyncio.to_thread(self._context_breakdown_lines, agent, source)
-            if breakdown_lines:
-                lines += [""] + breakdown_lines
-            return _with_account_blocks(lines)
-
-        # No agent at all -- rough count from session history
-        session_entry = await self.async_session_store.get_or_create_session(source)
-        try:
-            history = await self.async_session_store.load_transcript(session_entry.session_id)
-        except TranscriptReadError:
-            return history_unreadable()
-        if history:
-            approx, count = _transcript_estimate(history)
-            return _with_account_blocks([
-                t("gateway.usage.header_session_info"),
-                t("gateway.usage.label_messages", count=count),
-                t("gateway.usage.label_estimated_context", count=_fmt(approx)),
-                t("gateway.usage.detailed_after_first"),
-            ])
-        if account_lines or credits_lines or quota_lines:
-            return _with_account_blocks([])
-        return t("gateway.usage.no_data")
+        # /usage is the quota view. Token spend, the model name and context occupancy already
+        # render on /status and /context, so repeating them here was noise next to the numbers
+        # that actually decide whether the next turn runs.
+        lines: list[str] = []
+        if agent is not None:
+            lines.extend(_usage_rate_limit_lines(agent))
+        for block in (quota_lines, account_lines, credits_lines):
+            if block:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                lines.extend(block)
+        return "\n".join(lines) if any(lines) else t("gateway.usage.no_quota")
 
     async def _usage_quota_blocks(self):
         """``/usage``'s provider-quota blocks (agy + opencode-go): fail-open, off the event loop."""

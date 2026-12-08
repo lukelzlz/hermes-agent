@@ -478,6 +478,10 @@ gateway:
     agent_running: "**Agent Running:** {state}"
     state_yes: "Yes ⚡"
     state_no: "No"
+    agent_backend: "**Agent backend:** `{backend}`"
+    agent_backend_model: "**Agent backend:** `{backend}` · model `{model}`"
+    subagents: "**Subagents:** Hermes `{loop}` loop · model `{model}`"
+    subagents_inherit: "**Subagents:** Hermes `{loop}` loop · same model as the agent"
     queued: "**Queued follow-ups:** {count}"
     platforms: "**Connected Platforms:** {platforms}"
   discard:
@@ -604,6 +608,9 @@ gateway:
     quota_window_weekly: "weekly"
     quota_window_monthly: "monthly"
     quota_window_rolling: "rolling"
+    quota_projection_ok: "on this pace ~{pct}% left at reset"
+    quota_projection_exhaust: "on this pace runs out in {when}"
+    no_quota: "No quota information to show for this session."
 
   credits:
     not_logged_in: "Not logged into Nous Portal. Log in to see your credit balance and top up."

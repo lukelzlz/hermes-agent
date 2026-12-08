@@ -43,6 +43,9 @@ class TestParseAgyUsage:
         assert first.used_percent == pytest.approx(4.0)  # 96% remaining -> 4% used
         assert first.reset_at == datetime(2026, 12, 14, 14, 35, 35, tzinfo=UTC)
         assert first.label == "Gemini weekly"
+        # Window length feeds /usage's linear forecast.
+        assert first.duration_seconds == 7 * 86400.0
+        assert windows[1].duration_seconds == 5 * 3600.0
 
     def test_epoch_reset_stamp_means_no_reset(self):
         windows = quota_report.parse_agy_usage(AGY_SAMPLE)
@@ -179,6 +182,46 @@ class TestCollectQuotaBlocks:
         quota_report.collect_quota_blocks()
 
         assert len(calls) == 1
+
+
+class TestProjectWindow:
+    """The linear burn forecast: will the allowance last to the reset?"""
+
+    def test_comfortable_pace_shows_the_expected_remainder(self):
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+        # 4% used over the first day of a 7-day window -> 28% used by the reset.
+        window = AccountUsageWindow("Gemini weekly", 4.0, now + timedelta(days=6),
+                                    duration_seconds=7 * 86400.0)
+
+        assert quota_report.project_window(window, now=now) == "on this pace ~72% left at reset"
+
+    def test_fast_pace_predicts_exhaustion_before_the_reset(self):
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+        # 60% used over 4 of 7 days (15%/day) -> the last 40% lasts 2d16h.
+        window = AccountUsageWindow("Gemini weekly", 60.0, now + timedelta(days=3),
+                                    duration_seconds=7 * 86400.0)
+
+        assert quota_report.project_window(window, now=now) == "on this pace runs out in 2d16h"
+
+    def test_unknown_window_length_has_no_forecast(self):
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+
+        assert quota_report.project_window(AccountUsageWindow("Custom", 40.0, now + timedelta(hours=2)),
+                                           now=now) == ""
+
+    def test_just_started_window_is_not_extrapolated(self):
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+        # Only two minutes into a 5-hour window: noise, not a rate.
+        window = AccountUsageWindow("Rolling window", 40.0, now + timedelta(hours=5) - timedelta(minutes=2),
+                                    duration_seconds=5 * 3600.0)
+
+        assert quota_report.project_window(window, now=now) == ""
+
+    def test_nothing_used_has_no_forecast(self):
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+        window = AccountUsageWindow("Monthly", 0.0, now + timedelta(days=15), duration_seconds=30 * 86400.0)
+
+        assert quota_report.project_window(window, now=now) == ""
 
 
 class TestRenderQuotaLines:

@@ -65,6 +65,26 @@ _WINDOW_KEYS: dict[str, tuple[str, str]] = {
 # agy's family names are verbose; the bar line has to fit a phone screen.
 _FAMILY_SHORT = {"claude and gpt models": "Claude/GPT", "gemini models": "Gemini"}
 
+# Full length of each fixed window, so /usage can project the burn linearly. agy/opencode name
+# their windows (never a start stamp), so the label is the only source of the period:
+# 5-hour session/rolling, Monday-reset weekly, and the ~monthly plan period. Unknown → None.
+_HOUR = 3600.0
+_DAY = 24 * _HOUR
+_WINDOW_SECONDS: dict[str, float] = {
+    "five hour limit remaining": 5 * _HOUR,
+    "five hour limit": 5 * _HOUR,
+    "weekly limit remaining": 7 * _DAY,
+    "weekly limit": 7 * _DAY,
+    "monthly limit remaining": 30 * _DAY,
+    "monthly limit": 30 * _DAY,
+    "rolling window": 5 * _HOUR,
+    "weekly": 7 * _DAY,
+    "monthly": 30 * _DAY,
+}
+# The linear projection needs enough of the window to have elapsed to mean anything; a window
+# that started minutes ago would extrapolate noise into a scary "runs out in 4m".
+_PROJECTION_MIN_ELAPSED_S = 600.0
+
 
 @dataclass(frozen=True)
 class QuotaBlock:
@@ -167,7 +187,9 @@ def parse_agy_usage(text: str) -> tuple[AccountUsageWindow, ...]:
             except ValueError:
                 reset_at = None
         label = f"{_family_label(family)} {_window_label(raw_window)}".strip()
-        windows.append(AccountUsageWindow(label=label, used_percent=100.0 - remaining, reset_at=reset_at))
+        key = " ".join(raw_window.lower().split())
+        windows.append(AccountUsageWindow(label=label, used_percent=100.0 - remaining, reset_at=reset_at,
+                                          duration_seconds=_WINDOW_SECONDS.get(key)))
     return tuple(windows)
 
 
@@ -257,7 +279,51 @@ def _display_label(raw: str) -> str:
     return t(key) if key else raw
 
 
-def _window_line(label: str, window: AccountUsageWindow, label_width: int) -> str:
+def _short_duration(seconds: float) -> str:
+    """``2d3h`` / ``3h05m`` / ``12m`` — the projection's "runs out in" span."""
+    total = max(0, int(seconds))
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d{hours}h"
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+
+
+def project_window(window: AccountUsageWindow, *, now: Optional[datetime] = None) -> str:
+    """One linear forecast for a quota window: ``at reset ~N% left`` or ``runs out in …``.
+
+    Assumes the allowance is consumed at the average rate observed so far in the window:
+    ``elapsed = duration - until reset``, ``rate = used / elapsed``, and the rest of the window
+    burns at that rate. Empty when the window is unknown (no duration/reset), has not aged past
+    the noise floor, or nothing has been used — a hint on every line would be noise, not signal.
+    """
+    duration = getattr(window, "duration_seconds", None)
+    reset_at = window.reset_at
+    if not duration or duration <= 0 or reset_at is None or window.used_percent is None:
+        return ""
+    reference = now or datetime.now(UTC)
+    try:
+        remaining_s = (reset_at - reference).total_seconds()
+    except TypeError:  # naïve dt from a caller: compare as UTC
+        remaining_s = (reset_at.replace(tzinfo=UTC) - reference).total_seconds()
+    if remaining_s <= 0:
+        return ""
+    elapsed_s = duration - remaining_s
+    if elapsed_s < max(_PROJECTION_MIN_ELAPSED_S, duration * 0.02):
+        return ""  # too early in the window to extrapolate
+    used = max(0.0, min(100.0, float(window.used_percent)))
+    if used <= 0.0:
+        return ""
+    rate = used / elapsed_s  # percent per second
+    projected = used + rate * remaining_s
+    if projected < 100.0:
+        return t("gateway.usage.quota_projection_ok", pct=f"{100.0 - projected:.0f}")
+    return t("gateway.usage.quota_projection_exhaust", when=_short_duration((100.0 - used) / rate))
+
+
+def _window_line(label: str, window: AccountUsageWindow, label_width: int,
+                 *, now: Optional[datetime] = None) -> str:
     label = _display_label(label)
     if window.used_percent is None:
         body = t("gateway.usage.quota_unavailable_window")
@@ -265,11 +331,14 @@ def _window_line(label: str, window: AccountUsageWindow, label_width: int) -> st
         remaining = max(0.0, min(100.0, 100.0 - float(window.used_percent)))
         body = (f"{render_block_bar(remaining)}  "
                 f"{t('gateway.usage.quota_left', pct=f'{remaining:.0f}%')}")
-    hint = reset_hint(window.reset_at)
-    return f"  {_pad(label, label_width)}  {body}{'  ·  ' + hint if hint else ''}"
+    hint = reset_hint(window.reset_at, now=now)
+    projection = project_window(window, now=now)
+    tail = "  ·  ".join(part for part in (hint, projection) if part)
+    return f"  {_pad(label, label_width)}  {body}{'  ·  ' + tail if tail else ''}"
 
 
-def render_quota_lines(blocks: list[QuotaBlock], *, markdown: bool = False) -> list[str]:
+def render_quota_lines(blocks: list[QuotaBlock], *, markdown: bool = False,
+                       now: Optional[datetime] = None) -> list[str]:
     """The quota section: one header, then a labeled block per provider with block bars.
 
     Layout is plain text (no ANSI): Telegram/WeChat render proportional fonts, so every line
@@ -287,5 +356,5 @@ def render_quota_lines(blocks: list[QuotaBlock], *, markdown: bool = False) -> l
             lines.append("  " + t("gateway.usage.quota_block_unavailable", reason=reason))
             continue
         label_width = max(_display_width(_display_label(w.label)) for w in snapshot.windows)
-        lines.extend(_window_line(w.label, w, label_width) for w in snapshot.windows)
+        lines.extend(_window_line(w.label, w, label_width, now=now) for w in snapshot.windows)
     return lines

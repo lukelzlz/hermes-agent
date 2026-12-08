@@ -474,6 +474,10 @@ gateway:
     agent_running: "**代理运行中：** {state}"
     state_yes: "是 ⚡"
     state_no: "否"
+    agent_backend: "**主代理：** `{backend}`"
+    agent_backend_model: "**主代理：** `{backend}` · 模型 `{model}`"
+    subagents: "**子代理：** Hermes `{loop}` 循环 · 模型 `{model}`"
+    subagents_inherit: "**子代理：** Hermes `{loop}` 循环 · 跟随主代理模型"
     queued: "**排队的后续：** {count}"
     platforms: "**已连接平台：** {platforms}"
   discard:
@@ -600,6 +604,9 @@ gateway:
     quota_window_weekly: "周额度"
     quota_window_monthly: "月额度"
     quota_window_rolling: "滚动窗口"
+    quota_projection_ok: "按当前速率到重置还剩 ~{pct}%"
+    quota_projection_exhaust: "按当前速率 {when} 后耗尽"
+    no_quota: "这个会话暂时没有可显示的额度信息。"
   credits:
     not_logged_in: "未登录 Nous Portal。登录后即可查看额度余额并充值。"
   verbose:
