@@ -49,6 +49,24 @@ DELEGATE_MAX_CONCURRENT = 3
 _DELEGATE_SLOTS_LOCK = threading.Lock()
 _DELEGATE_ACTIVE = 0
 
+#: The Hermes session THIS bridge process serves.  ``_build_mcp_servers`` puts it in
+#: the spawn env and agy starts one bridge per ACP session, so the value at import time
+#: is authoritative.  Captured once because an in-process subagent publishes its own
+#: session id into process-wide ``os.environ`` (see ``_run_delegate_agent``); a live
+#: read would then stamp that child id onto later tasks, and ``wake`` finds no ACP
+#: session mapped for it ("no acp session to wake").
+_BRIDGE_HERMES_SESSION_ID = str(os.environ.get("HERMES_SESSION_ID") or "")
+
+
+def _bridge_hermes_session_id() -> str:
+    """Parent Hermes session id for work this bridge records (delegate tasks, cron).
+
+    Falls back to a live ``os.environ`` read when the id was empty at import (CLI
+    invocations, tests) so behaviour there is unchanged.
+    """
+    return _BRIDGE_HERMES_SESSION_ID or str(os.environ.get("HERMES_SESSION_ID") or "")
+
+
 
 @contextlib.contextmanager
 def _redirect_stdout_to_stderr() -> Iterator[None]:
@@ -323,6 +341,24 @@ def _tool_session_search(args: dict[str, Any]) -> str:
 
 
 def _run_delegate_agent(goal: str, model: str) -> str:
+    """Build a Hermes native subagent and run it to completion (blocking).
+
+    The subagent is constructed in THIS process — the ``hermes-bridge`` MCP server,
+    which agy spawns once per ACP session for one Hermes session.  An ``AIAgent``
+    publishes its own session id when built, and unmarked that write lands in
+    process-wide ``os.environ["HERMES_SESSION_ID"]``; every later
+    ``hermes_delegate_subagent`` / ``hermes_cronjob`` call in the bridge would then
+    stamp the CHILD's id, which has no ACP session mapped, so the finished task could
+    never be woken ("no acp session to wake").  Run the child inside
+    ``delegated_child_context()`` so its id stays task-local.
+    """
+    from agent.delegation_context import delegated_child_context
+
+    with delegated_child_context():
+        return _run_delegate_agent_body(goal, model)
+
+
+def _run_delegate_agent_body(goal: str, model: str) -> str:
     """Build a Hermes native subagent and run it to completion (blocking)."""
     with _redirect_stdout_to_stderr():
         _ensure_repo_root_on_path()
@@ -426,7 +462,7 @@ def _tool_delegate_subagent(args: dict[str, Any]) -> str:
             model=model,
             wait_seconds=wait_seconds,
             cwd=os.getcwd(),
-            hermes_session_id=str(os.environ.get("HERMES_SESSION_ID") or ""),
+            hermes_session_id=_bridge_hermes_session_id(),
             platform=str(os.environ.get("HERMES_PLATFORM") or ""),
             chat_id=str(os.environ.get("HERMES_CHAT_ID") or ""),
             thread_id=str(os.environ.get("HERMES_THREAD_ID") or ""),
@@ -524,8 +560,8 @@ def _tool_cronjob(args: dict[str, Any]) -> str:
             "timezone", "paused", "pinned", "session_id",
         }
         call_kwargs = {k: v for k, v in args.items() if k in allowed_keys and v is not None}
-        if not call_kwargs.get("session_id") and os.environ.get("HERMES_SESSION_ID"):
-            call_kwargs["session_id"] = os.environ["HERMES_SESSION_ID"]
+        if not call_kwargs.get("session_id") and _bridge_hermes_session_id():
+            call_kwargs["session_id"] = _bridge_hermes_session_id()
         if (
             action == "create"
             and (not call_kwargs.get("deliver") or call_kwargs.get("deliver") == "origin")

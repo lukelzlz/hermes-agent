@@ -353,6 +353,10 @@ def _delegate_env(monkeypatch, tmp_path):
     from plugins.agent_backend.agy_acp import hermes_mcp_server
 
     monkeypatch.setattr(hermes_mcp_server, "_DELEGATE_ACTIVE", 0, raising=False)
+    # The bridge freezes its session id at import (the id of the process it was spawned
+    # for). Blank it so a test exercises the documented os.environ fallback instead of
+    # the id of whatever process imported the module first.
+    monkeypatch.setattr(hermes_mcp_server, "_BRIDGE_HERMES_SESSION_ID", "", raising=False)
     return hermes_mcp_server
 
 
@@ -420,6 +424,158 @@ def test_delegate_subagent_requires_goal(monkeypatch, tmp_path):
     mcp = _delegate_env(monkeypatch, tmp_path)
     assert mcp._tool_delegate_subagent({"goal": "  "}).startswith("Error:")
     assert json.loads(mcp._tool_delegate_status({"task_id": "dl-nope-nope"}))["status"] == "not_found"
+
+
+# --- session identity: a subagent built in the bridge must not relabel the bridge ---
+# Regression for "no acp session to wake": the delegated subagent runs IN the
+# hermes-bridge MCP process, so an unmarked child published its own session id into
+# process-wide os.environ["HERMES_SESSION_ID"].  Every later delegate task then
+# recorded the CHILD id, which has no ACP session mapped, so its wake always fell
+# back to direct delivery instead of injecting into agy.
+
+
+def test_run_delegate_agent_marks_child_context(monkeypatch, tmp_path):
+    """The subagent body runs as a delegated child, so its session id stays task-local."""
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    from agent.delegation_context import is_delegated_child_context
+    from gateway.session_context import set_current_session_id
+
+    seen: dict[str, object] = {}
+
+    def _fake_body(goal: str, model: str) -> str:
+        seen["child_context"] = is_delegated_child_context()
+        # what AIAgent() construction does: publish this child's own session id
+        set_current_session_id("20261209_000100_child01")
+        seen["env_after_publish"] = os.environ.get("HERMES_SESSION_ID")
+        return f"did:{goal}"
+
+    monkeypatch.setattr(mcp, "_run_delegate_agent_body", _fake_body)
+
+    assert mcp._run_delegate_agent("job", "") == "did:job"
+    assert seen["child_context"] is True
+    # the child id never reached the process env the bridge stamps tasks from
+    assert seen["env_after_publish"] == "s-delegate"
+    assert os.environ.get("HERMES_SESSION_ID") == "s-delegate"
+
+
+def test_second_delegate_in_one_bridge_keeps_bridge_session_id(monkeypatch, tmp_path):
+    """A delegate created after another subagent ran must still carry the bridge session."""
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    from gateway.session_context import set_current_session_id
+
+    def _fake_body(goal: str, model: str) -> str:
+        set_current_session_id("20261209_000100_child01")
+        return "done"
+
+    monkeypatch.setattr(mcp, "_run_delegate_agent_body", _fake_body)
+
+    first = mcp._tool_delegate_subagent({"goal": "first job", "wait_seconds": 5})
+    second = mcp._tool_delegate_subagent({"goal": "second job", "wait_seconds": 5})
+    assert first == "done" and second == "done"
+
+    recorded = [
+        mcp._DELEGATE.read_task(t["task_id"])["hermes_session_id"]
+        for t in mcp._DELEGATE.list_tasks(limit=10)
+        if t["goal"] in ("first job", "second job")
+    ]
+    assert recorded == ["s-delegate", "s-delegate"]
+
+
+def test_bridge_session_id_survives_process_env_pollution(monkeypatch, tmp_path):
+    """Even with a polluted env (a bridge started before the fix, a stray writer), the
+    captured spawn-time id wins so the wake can still resolve the ACP session."""
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(mcp, "_BRIDGE_HERMES_SESSION_ID", "s-bridge", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261209_000100_child01")
+    monkeypatch.setattr(mcp, "_run_delegate_agent_body", lambda goal, model: "done")
+
+    mcp._tool_delegate_subagent({"goal": "polluted env job", "wait_seconds": 5})
+
+    task = next(
+        t for t in mcp._DELEGATE.list_tasks(limit=10) if t["goal"] == "polluted env job"
+    )
+    assert task["hermes_session_id"] == "s-bridge"
+
+
+def test_cronjob_tool_stamps_bridge_session_not_polluted_env(monkeypatch, tmp_path):
+    """Sibling path: ``hermes_cronjob`` stamps session_id from the same identity."""
+    mcp = _delegate_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(mcp, "_BRIDGE_HERMES_SESSION_ID", "s-bridge", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261209_000100_child01")
+
+    captured: dict[str, object] = {}
+
+    def _fake_cronjob(**kwargs):
+        captured.update(kwargs)
+        return "ok"
+
+    monkeypatch.setattr(mcp, "_ensure_repo_root_on_path", lambda: None)
+    monkeypatch.setitem(
+        sys.modules, "tools.cronjob_tools", SimpleNamespace(cronjob=_fake_cronjob)
+    )
+
+    assert mcp._tool_cronjob({"action": "list"}) == "ok"
+    assert captured["session_id"] == "s-bridge"
+
+
+def test_wake_end_to_end_resolves_the_bridge_session(monkeypatch, tmp_path):
+    """The whole point of the identity fix: a task stamped with the BRIDGE's session id
+    finds its ACP mapping in acp_sessions.json and wakes agy instead of falling back."""
+    _delegate_env(monkeypatch, tmp_path)
+    from plugins.agent_backend.agy_acp import backend as agy_backend
+    from plugins.agent_backend.agy_acp import delegate_tasks
+    from plugins.agent_backend.agy_acp.acp_client import AcpTurnResult
+
+    agy_backend._save_acp_session_id(tmp_path, "s-delegate", "acp-live")
+    task = delegate_tasks.create_task(
+        goal="summarise the logs",
+        hermes_session_id="s-delegate",
+        platform="telegram",
+        chat_id="42",
+        deliver_target="telegram:42",
+        cwd=str(tmp_path),
+    )
+    delegate_tasks.finish_task(task["task_id"], status="done", result="the logs say OK")
+    delegate_tasks.update_task(task["task_id"], sync_returned=True, wake_status="pending")
+
+    resumed: list[str] = []
+
+    class _FakeClient:
+        config = SimpleNamespace(turn_timeout=30.0, enable_mcp_bridge=False, expose_plugin_tools=False)
+
+        async def create_or_resume_session(self, **kw):
+            resumed.append(str(kw.get("resume_session_id") or ""))
+            return "acp-live"
+
+        async def run_prompt(self, *, session_id, prompt_blocks, **_kw):
+            return AcpTurnResult(session_id=session_id, final_response="agy woke")
+
+    claimed = delegate_tasks.read_task(task["task_id"])
+    assert claimed is not None
+    outcome = agy_backend._dispatch_delegate_wake(
+        claimed,
+        get_client=lambda: _FakeClient(),
+        deliver=lambda target, text: (True, ""),
+    )
+
+    assert outcome == "delivered"
+    assert resumed == ["acp-live"]
+    # a task stamped with a session that has no mapping still falls back, unchanged
+    stray = delegate_tasks.create_task(
+        goal="stray", hermes_session_id="20261209_000100_child01", deliver_target="telegram:42"
+    )
+    delegate_tasks.finish_task(stray["task_id"], status="done", result="out")
+    delegate_tasks.update_task(stray["task_id"], sync_returned=True, wake_status="pending")
+    delivered: list[tuple[str, str]] = []
+    stray_task = delegate_tasks.read_task(stray["task_id"])
+    assert stray_task is not None
+    outcome = agy_backend._dispatch_delegate_wake(
+        stray_task,
+        get_client=lambda: pytest.fail("unmapped session must not spawn a client"),
+        deliver=lambda target, text: (delivered.append((target, text)), (True, ""))[1],
+    )
+    assert outcome == "delivered_direct"
+    assert delivered and delivered[0][0] == "telegram:42"
 
 
 def _finished_task(tmp_path, monkeypatch):
