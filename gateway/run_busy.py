@@ -1119,7 +1119,8 @@ class GatewayBusySessionMixin:
 
     # busy_handler key (hermes_cli/commands.py CommandDef) → mid-run variant ``_busy_<key>_command``.
     _BUSY_SPECIAL_HANDLERS: dict[str, str] = {
-        k: f"_busy_{k}_command" for k in ("start", "stop", "new", "queue", "steer", "goal", "loop", "moa")
+        k: f"_busy_{k}_command"
+        for k in ("start", "stop", "new", "queue", "steer", "goal", "loop", "moa", "usage")
     }
 
     async def _dispatch_busy_slash_command(self, event: MessageEvent, cmd_def, quick_key: str, source):
@@ -1198,6 +1199,20 @@ class GatewayBusySessionMixin:
         )
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         return stopped_reply("gateway.stop.stopped", await stop_chat_processes(processes))
+
+    async def _busy_usage_command(self, event: MessageEvent, quick_key: str, source):
+        """Read-only `/usage` mid-turn; the mutating `reset` subcommand waits for the turn to end.
+
+        Same handler as the idle path (live agent counters are exactly what a running turn has),
+        but only once it has accepted the arguments — an accepted command fires the local
+        ``pre_command`` hook, and a refused one must not.
+        """
+        args = (event.get_command_args() or "").strip().lower().split()
+        if args[:1] == ["reset"]:
+            return t("gateway.usage.reset_busy")
+        await _busy_accepted()
+        async with self._async_profile_scope_for_source(source):
+            return await self._handle_usage_command(event)
 
     async def _busy_new_command(self, event: MessageEvent, quick_key: str, source):
         # /reset and /new bypass the running-agent guard (else they'd queue as user text and replay

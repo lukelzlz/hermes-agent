@@ -723,6 +723,10 @@ class GatewayStatusCommandsMixin:
             )
             return result.message
 
+        # Quota blocks (agy + opencode-go) start now and are awaited after the account fetch, so
+        # /usage answers while an agent is mid-turn: both are network calls (~4 s for the agy CLI).
+        quota_task = asyncio.ensure_future(self._usage_quota_blocks())
+
         # Account usage off the event loop so slow provider APIs don't block the gateway;
         # failures are non-fatal (account_lines stays []).
         account_snapshot = provider and await _quiet(
@@ -731,6 +735,14 @@ class GatewayStatusCommandsMixin:
         account_lines = (
             render_account_usage_lines(account_snapshot, markdown=True) if account_snapshot else []
         )
+
+        quota_blocks = await quota_task
+        # The quota block renders this provider's windows with bars; the generic account block would
+        # repeat them in the old layout. Only suppressed when the quota fetch actually succeeded.
+        if str(provider or "").strip().lower() in {b.key for b in quota_blocks if b.has_windows}:
+            account_lines = []
+        from agent.quota_report import render_quota_lines
+        quota_lines = render_quota_lines(quota_blocks, markdown=True)
 
         # The Nous section (shared with CLI/TUI) after the provider's block, whenever Nous is signed in;
         # its top-up lines only on a Nous route. Fail-open: never break /usage.
@@ -746,7 +758,7 @@ class GatewayStatusCommandsMixin:
 
         def _with_account_blocks(lines: list[str]) -> str:
             # Each block is preceded by a blank divider only when something precedes it.
-            for block in (account_lines, credits_lines):
+            for block in (quota_lines, account_lines, credits_lines):
                 if block:
                     if lines:
                         lines.append("")
@@ -775,9 +787,15 @@ class GatewayStatusCommandsMixin:
                 t("gateway.usage.label_estimated_context", count=_fmt(approx)),
                 t("gateway.usage.detailed_after_first"),
             ])
-        if account_lines or credits_lines:
+        if account_lines or credits_lines or quota_lines:
             return _with_account_blocks([])
         return t("gateway.usage.no_data")
+
+    async def _usage_quota_blocks(self):
+        """``/usage``'s provider-quota blocks (agy + opencode-go): fail-open, off the event loop."""
+        from agent.quota_report import collect_quota_blocks
+
+        return await _quiet(lambda: asyncio.to_thread(collect_quota_blocks), []) or []
 
     async def _persisted_billing_route(self, source):
         """``(provider, base_url)`` from the SessionDB row / most recent route when no agent is resident."""

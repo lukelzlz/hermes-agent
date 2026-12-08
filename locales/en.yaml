@@ -589,6 +589,22 @@ gateway:
     no_data: "No usage data available for this session."
     unknown_subcommand: "Unknown /usage subcommand: `{args}`. Try `/usage` or `/usage reset [--force]`."
     reset_wrong_provider: "Banked usage resets are only available on the openai-codex provider. Switch with `/model` first."
+    reset_busy: "`/usage reset` redeems a credit, so it can't run while I'm working. The read-only `/usage` works any time — try the reset again once this turn finishes."
+    quota_header: "🔋 **Provider quotas**"
+    quota_provider_agy: "agy · Antigravity"
+    quota_provider_opencode: "opencode go"
+    quota_left: "{pct} left"
+    quota_reset_in: "resets in {when}"
+    quota_reset_at: "resets {when}"
+    quota_reset_now: "resetting now"
+    quota_unavailable_window: "unavailable"
+    quota_no_data: "no data"
+    quota_block_unavailable: "⚠️ couldn't read the quota ({reason})"
+    quota_window_five_hour: "5h"
+    quota_window_weekly: "weekly"
+    quota_window_monthly: "monthly"
+    quota_window_rolling: "rolling"
+
   credits:
     not_logged_in: "Not logged into Nous Portal. Log in to see your credit balance and top up."
   verbose:
