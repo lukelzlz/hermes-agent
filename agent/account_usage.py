@@ -33,6 +33,10 @@ class AccountUsageWindow:
     # ``model``: the window caps only one model family (Anthropic Opus/Sonnet weekly) and can
     # never imply the account itself is out of quota.
     scope: str = "account"
+    # The window's full length in seconds when the provider's window is a fixed period (5 h
+    # rolling/session, 7-day weekly, ~30-day monthly). ``/usage`` uses it with ``reset_at`` to
+    # project the burn linearly ("will the allowance last to the reset?"); None = no projection.
+    duration_seconds: Optional[float] = None
 
 
 @dataclass(frozen=True)

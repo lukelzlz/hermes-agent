@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND = "native"
 BUILTIN_BACKENDS = frozenset({"native", "default"})
-NATIVE_DEFAULT_PLATFORMS = frozenset({"subagent", "cron"})
+NATIVE_DEFAULT_PLATFORMS = frozenset({"subagent", "cron", "webhook"})
 
 _registry: ProviderRegistry[AgentBackend] = ProviderRegistry(
     label="AgentBackend",
@@ -58,7 +58,7 @@ def configured_backend(agent: Any = None, config: Optional[Mapping[str, Any]] = 
     raw = getattr(agent, "backend", None) if agent is not None else None
     if isinstance(raw, str) and raw.strip():
         return lower_key(raw)
-    # Hermes subagents and background cron jobs inherit the native loop
+    # Hermes subagents, background cron jobs, and webhook triggers inherit the native loop
     # (e.g. configured DeepSeek model/delegation) unless explicitly overridden.
     if agent is not None and getattr(agent, "platform", None) in NATIVE_DEFAULT_PLATFORMS:
         return DEFAULT_BACKEND

@@ -1,10 +1,13 @@
 """Tests for gateway /usage command — agent cache lookup and output fields."""
 
+import contextlib
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from gateway.run import GatewayRunner
 
 
 def _make_mock_agent(**overrides):
@@ -44,8 +47,6 @@ def _make_mock_agent(**overrides):
 
 def _make_runner(session_key, agent=None, cached_agent=None):
     """Build a bare GatewayRunner with just the fields _handle_usage_command needs."""
-    from gateway.run import GatewayRunner
-
     runner = object.__new__(GatewayRunner)
     runner._running_agents = {}
     runner._agent_cache = {}
@@ -80,7 +81,8 @@ class TestUsageCachedAgent:
     """The main fix: /usage should find agents in _agent_cache between turns."""
 
     @pytest.mark.asyncio
-    async def test_cached_agent_shows_detailed_usage(self):
+    async def test_cached_agent_contributes_rate_limits(self):
+        """Quota-only now: the agent supplies its rate-limit state, not its token totals."""
         agent = _make_mock_agent()
         runner = _make_runner(SK, cached_agent=agent)
         event = MagicMock()
@@ -88,28 +90,27 @@ class TestUsageCachedAgent:
         with patch("agent.rate_limit_tracker.format_rate_limit_compact", return_value="RPM: 50/60"):
             result = await runner._handle_usage_command(event)
 
-        assert "claude-sonnet-4.6" in result
-        assert "35,000" in result  # input tokens
-        assert "10,000" in result  # output tokens
-        assert "50,000" in result  # total
-        assert "30,000" in result  # context
-        assert "Compressions: 1" in result
+        assert "⏱️ **Rate Limits:** RPM: 50/60" in result
+        # The session model and token breakdown belong to /status and /context.
+        assert "claude-sonnet-4.6" not in result
+        assert "Input tokens" not in result
+        assert "Session Token Usage" not in result
 
     @pytest.mark.asyncio
     async def test_running_agent_preferred_over_cache(self):
-        """When agent is in both dicts, the running one wins."""
-        running = _make_mock_agent(session_api_calls=10, session_total_tokens=80_000)
-        cached = _make_mock_agent(session_api_calls=5, session_total_tokens=50_000)
+        """When agent is in both dicts, the running one supplies /usage's rate limits."""
+        running = _make_mock_agent()
+        cached = _make_mock_agent()
+        running.get_rate_limit_state.return_value.tag = "running-limit"
+        cached.get_rate_limit_state.return_value.tag = "cached-limit"
         runner = _make_runner(SK, agent=running, cached_agent=cached)
         event = MagicMock()
 
-        with patch("agent.rate_limit_tracker.format_rate_limit_compact", return_value="RPM: 50/60"), \
-             patch("agent.usage_pricing.estimate_usage_cost") as mock_cost:
-            mock_cost.return_value = MagicMock(amount_usd=None, status="unknown")
+        with patch("agent.rate_limit_tracker.format_rate_limit_compact", side_effect=lambda st: st.tag):
             result = await runner._handle_usage_command(event)
 
-        assert "80,000" in result   # running agent's total
-        assert "API calls: 10" in result
+        assert "running-limit" in result
+        assert "cached-limit" not in result
 
 
 class TestUsageAccountSection:
@@ -271,11 +272,11 @@ class TestUsageReset:
         assert seen["api_key"] == "tok"
 
 
-class TestUsageContextBreakdown:
-    """The /usage output includes the per-category context breakdown."""
+class TestUsageIsQuotaOnly:
+    """The /usage output no longer repeats session token/model/context figures."""
 
     @pytest.mark.asyncio
-    async def test_breakdown_lines_rendered_for_live_agent(self):
+    async def test_usage_omits_session_stats_and_context_breakdown(self):
         agent = _make_mock_agent()
         runner = _make_runner(SK, cached_agent=agent)
         session_entry = MagicMock()
@@ -286,31 +287,193 @@ class TestUsageContextBreakdown:
         ]
         event = MagicMock()
 
-        fake_payload = {
-            "categories": [
-                {"id": "system_prompt", "label": "System prompt", "tokens": 4000, "color": "x"},
-                {"id": "tool_definitions", "label": "Tool definitions", "tokens": 6000, "color": "x"},
-                {"id": "conversation", "label": "Conversation", "tokens": 0, "color": "x"},
-            ],
-            "estimated_total": 10000,
-            "context_max": 200000,
-            "context_percent": 5,
-            "context_used": 30000,
-            "model": "anthropic/claude-sonnet-4.6",
-        }
-
-        with patch("agent.rate_limit_tracker.format_rate_limit_compact", return_value="RPM: 50/60"), \
-             patch("agent.context_breakdown.compute_session_context_breakdown", return_value=fake_payload):
+        with patch("agent.rate_limit_tracker.format_rate_limit_compact", return_value="RPM: 50/60"):
             result = await runner._handle_usage_command(event)
 
-        # Localized header + at least the two non-zero category labels appear,
-        # each labelled as a percentage of the estimated total.
-        assert "Context breakdown" in result
-        assert "System prompt" in result
-        assert "Tool definitions" in result
-        assert "4,000" in result   # system prompt tokens, comma-formatted
-        assert "40%" in result     # 4000 / 10000
-        assert "60%" in result     # 6000 / 10000
-        # Zero-token category is dropped, not rendered.
-        assert "Conversation" not in result
+        for absent in ("Session Token Usage", "Input tokens", "Output tokens",
+                       "Compressions", "Context breakdown", "claude-sonnet-4.6"):
+            assert absent not in result
 
+    @pytest.mark.asyncio
+    async def test_an_empty_quota_view_says_so(self, monkeypatch):
+        """No agent, no account block, no credits, no provider quotas -> one honest line."""
+        from agent.i18n import t
+
+        runner = _make_runner(SK)
+        runner._resolve_session_agent_runtime = lambda **kw: (None, {})
+        monkeypatch.setattr("agent.quota_report.collect_quota_blocks", lambda: [])
+        monkeypatch.setattr("agent.account_usage_nous.nous_usage_lines", lambda **_kw: [])
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert result == t("gateway.usage.no_quota")
+
+
+class TestUsageQuotaSection:
+    """agy + opencode-go quota blocks, with block bars, appended to /usage."""
+
+    def _quota_blocks(self, *, windows=True):
+        from datetime import UTC, datetime, timedelta
+
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.quota_report import QuotaBlock
+
+        now = datetime.now(UTC)
+        agy_window = AccountUsageWindow(label="Gemini weekly", used_percent=4.0,
+                                        reset_at=now + timedelta(days=6),
+                                        duration_seconds=7 * 86400.0)
+        oc_window = AccountUsageWindow(label="Monthly", used_percent=28.0,
+                                       reset_at=now + timedelta(days=20),
+                                       duration_seconds=30 * 86400.0)
+        agy = AccountUsageSnapshot(
+            provider="agy", source="agy_cli", fetched_at=now,
+            windows=(agy_window,),
+        ) if windows else None
+        oc = AccountUsageSnapshot(
+            provider="opencode-go", source="go_usage_api", fetched_at=now,
+            windows=(oc_window,),
+        ) if windows else None
+        return [QuotaBlock("agy", "agy · Antigravity", snapshot=agy),
+                QuotaBlock("opencode-go", "opencode go", snapshot=oc)]
+
+    def _armed_runner(self, monkeypatch, provider, blocks):
+        from agent import quota_report
+
+        runner = _make_runner(SK, cached_agent=_make_mock_agent(provider=provider))
+        runner.session_store.get_or_create_session.return_value = MagicMock(session_id="sess-q")
+        runner.session_store.load_transcript.return_value = [{"role": "user", "content": "hi"}]
+        monkeypatch.setattr(quota_report, "collect_quota_blocks", lambda: blocks)
+        monkeypatch.setattr("agent.rate_limit_tracker.format_rate_limit_compact",
+                            lambda state: "RPM: 1/60")
+        monkeypatch.setattr("gateway.slash_commands_status.fetch_account_usage",
+                            lambda provider, base_url=None, api_key=None: object())
+        monkeypatch.setattr("gateway.slash_commands_status.render_account_usage_lines",
+                            lambda snapshot, markdown=False: ["generic-account-block"])
+        monkeypatch.setattr("agent.account_usage_nous.nous_usage_lines", lambda **_kw: [])
+        return runner
+
+    @pytest.mark.asyncio
+    async def test_quota_blocks_render_both_providers_with_bars(self, monkeypatch):
+        runner = self._armed_runner(monkeypatch, "opencode-go", self._quota_blocks())
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert "🔋 **Provider quotas**" in result
+        assert "**agy · Antigravity**" in result and "**opencode go**" in result
+        assert "███████" in result          # block bar, not the old "x% remaining" prose
+        assert "96% left" in result and "72% left" in result
+        # Linear forecast: 4% used over 1 of 7 days -> ~72% at reset; 28% over 10 of 30 days
+        # -> ~16% at reset.
+        assert "~72% left at reset" in result
+        assert "~16% left at reset" in result
+
+    @pytest.mark.asyncio
+    async def test_a_window_that_will_exhaust_before_reset_says_so(self, monkeypatch):
+        from datetime import UTC, datetime, timedelta
+
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.quota_report import QuotaBlock
+
+        now = datetime.now(UTC)
+        block = QuotaBlock("agy", "agy · Antigravity", snapshot=AccountUsageSnapshot(
+            provider="agy", source="agy_cli", fetched_at=now,
+            windows=(AccountUsageWindow(label="Gemini weekly", used_percent=60.0,
+                                        reset_at=now + timedelta(days=3),
+                                        duration_seconds=7 * 86400.0),),
+        ))
+        runner = self._armed_runner(monkeypatch, "agy", [block])
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert "runs out in 2d16h" in result
+
+    @pytest.mark.asyncio
+    async def test_opencode_route_drops_the_duplicate_generic_block(self, monkeypatch):
+        """The quota block already shows opencode-go's windows, in the bar layout."""
+        runner = self._armed_runner(monkeypatch, "opencode-go", self._quota_blocks())
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert "generic-account-block" not in result
+
+    @pytest.mark.asyncio
+    async def test_a_failed_quota_fetch_keeps_the_generic_block(self, monkeypatch):
+        runner = self._armed_runner(monkeypatch, "opencode-go", self._quota_blocks(windows=False))
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert "generic-account-block" in result      # nothing else would show the windows
+        assert "couldn't read the quota" in result
+
+    @pytest.mark.asyncio
+    async def test_other_providers_keep_their_account_block(self, monkeypatch):
+        runner = self._armed_runner(monkeypatch, "openai-codex", self._quota_blocks())
+
+        result = await runner._handle_usage_command(MagicMock())
+
+        assert "generic-account-block" in result      # not an opencode route
+        assert "🔋 **Provider quotas**" in result
+
+
+class TestUsageMidTurn:
+    """/usage answers while an agent is running (same mechanism as /status)."""
+
+    def _runner(self):
+        runner = _make_runner(SK)
+        runner._handle_usage_command = AsyncMock(return_value="usage-body")
+        runner._async_profile_scope_for_source = lambda source: contextlib.nullcontext()
+        return runner
+
+    def test_command_def_dispatches_mid_run(self):
+        from hermes_cli.commands import resolve_command
+
+        cmd = resolve_command("usage")
+
+        assert cmd.busy_policy == "dispatch"
+        assert cmd.busy_handler == "usage"
+
+    def test_busy_route_selects_the_special_variant(self):
+        from hermes_cli.commands import resolve_command
+
+        runner = _make_runner(SK)
+
+        assert runner._busy_slash_route(resolve_command("usage")) == ("special", "_busy_usage_command")
+
+    @pytest.mark.asyncio
+    async def test_busy_dispatch_routes_usage_to_the_variant(self):
+        """The registry's busy_policy is what gets /usage answered mid-run, not a queue entry."""
+        from hermes_cli.commands import resolve_command
+
+        runner = self._runner()
+        event = MagicMock()
+        event.get_command_args.return_value = ""
+        event.source = MagicMock()
+
+        result = await runner._dispatch_busy_slash_command(event, resolve_command("usage"), SK, event.source)
+
+        assert result == "usage-body"
+
+    @pytest.mark.asyncio
+    async def test_read_only_usage_runs_through_the_normal_handler(self):
+        runner = self._runner()
+        event = MagicMock()
+        event.get_command_args.return_value = ""
+
+        result = await runner._busy_usage_command(event, SK, MagicMock())
+
+        assert result == "usage-body"
+        runner._handle_usage_command.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_reset_is_refused_mid_run(self):
+        """`reset` redeems a credit — a mutating subcommand waits for the turn to end."""
+        from agent.i18n import t
+
+        runner = self._runner()
+        event = MagicMock()
+        event.get_command_args.return_value = "reset --force"
+
+        result = await runner._busy_usage_command(event, SK, MagicMock())
+
+        assert result == t("gateway.usage.reset_busy")
+        runner._handle_usage_command.assert_not_awaited()

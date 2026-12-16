@@ -89,13 +89,17 @@ class OpenCodeGoProfile(ProviderProfile):
             response.raise_for_status()
         usage = (response.json() or {}).get("usage") or {}
         windows = []
+        # Fixed periods from opencode's docs: rolling = the 5-hour window, weekly resets
+        # Monday, monthly = the paid period (treated as ~30 days for the linear forecast).
+        periods = {"rolling": 5 * 3600.0, "weekly": 7 * 86400.0, "monthly": 30 * 86400.0}
         for key, label in (("rolling", "Rolling window"), ("weekly", "Weekly"), ("monthly", "Monthly")):
             window = usage.get(key) or {}
             if window.get("percent") is None:
                 continue
             reset_raw = str(window.get("resetsAt") or "").replace("Z", "+00:00")
             reset_at = datetime.fromisoformat(reset_raw) if reset_raw else None
-            windows.append(AccountUsageWindow(label=label, used_percent=float(window["percent"]), reset_at=reset_at))
+            windows.append(AccountUsageWindow(label=label, used_percent=float(window["percent"]),
+                                              reset_at=reset_at, duration_seconds=periods[key]))
         return AccountUsageSnapshot(provider=self.name, source="go_usage_api",
                                     fetched_at=datetime.now(UTC), windows=tuple(windows))
 

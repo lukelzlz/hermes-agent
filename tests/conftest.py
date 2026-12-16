@@ -539,6 +539,26 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_quota_cli(request, monkeypatch):
+    """Pin ``/usage``'s provider-quota fetchers to "no data" for every test.
+
+    The agy block shells out to ``agy -p "/usage"`` (~4 s) and the opencode block hits a provider
+    usage endpoint; neither is I/O a unit test asked for, and both would make ``/usage`` tests
+    depend on the developer's logins. Tests of the quota path patch the seams themselves or opt
+    out with ``@pytest.mark.real_quota_cli``.
+    """
+    if request.node.get_closest_marker("real_quota_cli"):
+        return
+    try:
+        from agent import quota_report
+    except Exception:
+        return
+    quota_report.clear_cache()
+    monkeypatch.setattr(quota_report, "fetch_agy_quota", lambda **kwargs: None, raising=False)
+    monkeypatch.setattr(quota_report, "fetch_opencode_quota", lambda: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 

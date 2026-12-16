@@ -194,17 +194,30 @@ class TestFallbackIsLabelledOnSurfaces:
                                    dim="#888", context_marker="fallback")
         assert any("128K context (fallback)" in str(x) for x in lines)
 
+    @pytest.mark.allow_real_home_io  # slash dispatch reads the install's own manifest metadata
     @pytest.mark.asyncio
-    async def test_gateway_usage_marks_the_fallback_window(self):
+    async def test_gateway_status_marks_the_fallback_window(self):
         _resolve()
+        import threading
+        from datetime import datetime
+
+        from gateway.session import SessionEntry, build_session_key
+        from tests.gateway.test_status_command import _make_event, _make_runner, _make_source
         agent = MagicMock(model="acme.unknown-model-v1", provider="bedrock", base_url=RUNTIME_URL,
                           session_input_tokens=9_000, session_output_tokens=1_000, session_total_tokens=10_000,
                           session_api_calls=2, session_cache_read_tokens=0, session_cache_write_tokens=0)
         agent.get_rate_limit_state.return_value = None
         agent.context_compressor = SimpleNamespace(last_prompt_tokens=9_000, context_length=128_000,
                                                    compression_count=0, _config_context_length=None)
-        from gateway.slash_commands_status import _usage_agent_stats_lines
-        line = next(x for x in _usage_agent_stats_lines(agent) if "128,000" in x)
+        source = _make_source()
+        entry = SessionEntry(session_key=build_session_key(source), session_id="sess-fb",
+                             created_at=datetime.now(), updated_at=datetime.now(),
+                             platform=source.platform, chat_type="dm")
+        runner = _make_runner(entry)
+        runner._agent_cache_lock = threading.Lock()
+        runner._agent_cache[build_session_key(source)] = (agent, "sig")
+        status = await runner._handle_message(_make_event("/status"))
+        line = next(x for x in status.splitlines() if "128,000" in x)
         assert "(fallback)" in line
 
     def test_cli_model_switch_marks_the_fallback_window(self, monkeypatch):

@@ -78,6 +78,11 @@ class _AsyncLoopThread:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return fut.result(timeout=timeout if timeout and timeout > 0 else None)
 
+    def submit_future(self, coro: Any) -> Any:
+        """Like :meth:`submit`, but return the concurrent future so callers can time out / cancel."""
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
 
 _LOOP_THREAD_LOCK = threading.Lock()
 _LOOP_THREAD: Optional[_AsyncLoopThread] = None
@@ -369,9 +374,17 @@ class AgyAcpClient:
         system_prompt_append: str = "",
         mcp_servers: Optional[list[dict[str, Any]]] = None,
         resume_session_id: Optional[str] = None,
+        meta_out: Optional[dict[str, Any]] = None,
     ) -> str:
+        """Return an ACP session id, resuming ``resume_session_id`` when possible.
+
+        A failed resume silently falls back to ``session/new``; callers that
+        persist the returned id (delegate wake) need to know which happened, so
+        pass ``meta_out`` and read ``meta_out["resumed"]`` afterwards.
+        """
         await self.ensure_started()
         sid: Optional[str] = None
+        resumed = False
         if resume_session_id:
             try:
                 res = await self.request(
@@ -384,8 +397,13 @@ class AgyAcpClient:
                     timeout=self.config.init_timeout,
                 )
                 sid = str(res.get("sessionId") or resume_session_id)
+                resumed = True
             except Exception as exc:
                 logger.info("session/resume failed for %s (%s); creating new session", resume_session_id, exc)
+
+        if meta_out is not None:
+            meta_out["resumed"] = resumed
+            meta_out["requested_session_id"] = resume_session_id or ""
 
         if not sid:
             params: dict[str, Any] = {
