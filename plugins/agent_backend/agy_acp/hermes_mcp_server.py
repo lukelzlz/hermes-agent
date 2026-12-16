@@ -67,6 +67,49 @@ def _bridge_hermes_session_id() -> str:
     return _BRIDGE_HERMES_SESSION_ID or str(os.environ.get("HERMES_SESSION_ID") or "")
 
 
+#: Per-session context handed over through ``HERMES_BRIDGE_CTX`` (written by
+#: ``backend._build_mcp_servers``) instead of being baked into the spawn env.
+#: ``agy`` fingerprints the MCP server config - including env - to name the
+#: instance, so per-turn values (platform, chat id, deliver target, ...) must
+#: travel through this file; otherwise the instance name changes every turn and
+#: resumed conversations fail with "tool is not enabled for server ...".
+_BRIDGE_CTX_LOCK = threading.Lock()
+_BRIDGE_CTX_CACHE: tuple[str, float, dict[str, str]] = ("", 0.0, {})
+
+
+def _bridge_ctx() -> dict[str, str]:
+    global _BRIDGE_CTX_CACHE
+    path = str(os.environ.get("HERMES_BRIDGE_CTX") or "")
+    if not path:
+        return {}
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {}
+    with _BRIDGE_CTX_LOCK:
+        cached_path, cached_mtime, cached = _BRIDGE_CTX_CACHE
+        if cached_path == path and cached_mtime == mtime:
+            return cached
+    data: dict[str, str] = {}
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            data = {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
+    except Exception:
+        data = {}
+    with _BRIDGE_CTX_LOCK:
+        _BRIDGE_CTX_CACHE = (path, mtime, data)
+    return data
+
+
+def _bridge_env(key: str, default: str = "") -> str:
+    """Session-scoped value: spawn env first, then the per-session context file."""
+    val = os.environ.get(key)
+    if val:
+        return val
+    return _bridge_ctx().get(key) or default
+
+
 
 @contextlib.contextmanager
 def _redirect_stdout_to_stderr() -> Iterator[None]:
@@ -192,7 +235,7 @@ def _get_memory_manager() -> Any:
 
         init_kwargs: dict[str, Any] = {
             "session_id": os.environ.get("HERMES_SESSION_ID") or "agy-acp-mcp",
-            "platform": os.environ.get("HERMES_PLATFORM") or "cli",
+            "platform": _bridge_env("HERMES_PLATFORM") or "cli",
             "hermes_home": home_str,
             "agent_context": "primary",
         }
@@ -202,7 +245,7 @@ def _get_memory_manager() -> Any:
             ("HERMES_CHAT_ID", "chat_id"),
             ("HERMES_THREAD_ID", "thread_id"),
         ):
-            val = os.environ.get(env_key)
+            val = _bridge_env(env_key)
             if val:
                 init_kwargs[kw_key] = val
 
@@ -267,7 +310,7 @@ def _tool_memory_update(args: dict[str, Any]) -> str:
                 "write_origin": "assistant_tool",
                 "execution_context": "foreground",
                 "session_id": os.environ.get("HERMES_SESSION_ID") or "",
-                "platform": os.environ.get("HERMES_PLATFORM") or "cli",
+                "platform": _bridge_env("HERMES_PLATFORM") or "cli",
                 "tool_name": "memory",
             },
         )
@@ -414,11 +457,11 @@ def _coerce_wait_seconds(raw: Any) -> float:
 
 
 def _delegate_deliver_target() -> str:
-    explicit = str(os.environ.get("HERMES_DEFAULT_DELIVER") or "").strip()
+    explicit = str(_bridge_env("HERMES_DEFAULT_DELIVER")).strip()
     if explicit:
         return explicit
-    platform = str(os.environ.get("HERMES_PLATFORM") or "").strip()
-    chat_id = str(os.environ.get("HERMES_CHAT_ID") or "").strip()
+    platform = str(_bridge_env("HERMES_PLATFORM")).strip()
+    chat_id = str(_bridge_env("HERMES_CHAT_ID")).strip()
     if platform and chat_id and platform != "cli":
         return f"{platform}:{chat_id}"
     return ""
@@ -463,9 +506,9 @@ def _tool_delegate_subagent(args: dict[str, Any]) -> str:
             wait_seconds=wait_seconds,
             cwd=os.getcwd(),
             hermes_session_id=_bridge_hermes_session_id(),
-            platform=str(os.environ.get("HERMES_PLATFORM") or ""),
-            chat_id=str(os.environ.get("HERMES_CHAT_ID") or ""),
-            thread_id=str(os.environ.get("HERMES_THREAD_ID") or ""),
+            platform=str(_bridge_env("HERMES_PLATFORM")),
+            chat_id=str(_bridge_env("HERMES_CHAT_ID")),
+            thread_id=str(_bridge_env("HERMES_THREAD_ID")),
             deliver_target=_delegate_deliver_target(),
         )
     except Exception:
@@ -565,9 +608,9 @@ def _tool_cronjob(args: dict[str, Any]) -> str:
         if (
             action == "create"
             and (not call_kwargs.get("deliver") or call_kwargs.get("deliver") == "origin")
-            and os.environ.get("HERMES_DEFAULT_DELIVER")
+            and _bridge_env("HERMES_DEFAULT_DELIVER")
         ):
-            call_kwargs["deliver"] = os.environ["HERMES_DEFAULT_DELIVER"]
+            call_kwargs["deliver"] = _bridge_env("HERMES_DEFAULT_DELIVER")
         return str(cronjob(**call_kwargs))
     except Exception as exc:
         return f"Error executing Hermes cronjob: {exc}"

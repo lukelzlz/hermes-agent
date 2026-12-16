@@ -313,12 +313,33 @@ def test_mcp_server_exposes_plugin_registered_tools(monkeypatch):
 
 
 def test_build_mcp_servers_carries_deliver_and_session_env(tmp_path):
+    import json
+
     from plugins.agent_backend.agy_acp.backend import _build_mcp_servers
 
     servers = _build_mcp_servers(tmp_path, True, session_id="s-99", default_deliver="qqbot:12345")
     env_map = {e["name"]: e["value"] for e in servers[0]["env"]}
     assert env_map["HERMES_SESSION_ID"] == "s-99"
-    assert env_map["HERMES_DEFAULT_DELIVER"] == "qqbot:12345"
+    # Volatile values travel through the per-session context file, never the env:
+    # agy fingerprints the env to name the MCP instance, so the env must stay
+    # constant for a session or resumed conversations lose their tool bindings.
+    assert "HERMES_DEFAULT_DELIVER" not in env_map
+    ctx = json.loads(open(env_map["HERMES_BRIDGE_CTX"], encoding="utf-8").read())
+    assert ctx["HERMES_DEFAULT_DELIVER"] == "qqbot:12345"
+
+
+def test_build_mcp_servers_env_is_stable_across_turn_contexts(tmp_path):
+    from plugins.agent_backend.agy_acp.backend import _build_mcp_servers
+
+    def _env(**kw):
+        servers = _build_mcp_servers(tmp_path, True, session_id="s-77", **kw)
+        return [(e["name"], e["value"]) for e in servers[0]["env"]]
+
+    # A chat turn carries platform/user/chat; a delegate-wake turn does not.
+    chat = _env(default_deliver="telegram:1", platform="telegram", user_id="1", chat_id="1")
+    wake = _env(default_deliver="telegram:1", platform="telegram", chat_id="1")
+    empty = _env()
+    assert chat == wake == empty
 
 
 def test_slim_system_context_prefers_soul_and_platform_guidance(tmp_path):

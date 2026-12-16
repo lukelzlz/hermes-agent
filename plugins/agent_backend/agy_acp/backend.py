@@ -92,6 +92,43 @@ def _to_acp_prompt_blocks(user_message: Any) -> list[dict[str, Any]]:
     return [{"type": "text", "text": str(user_message or "")}]
 
 
+def _bridge_ctx_path(hermes_home: Path, session_id: str) -> Path:
+    """Per-session Bridge context file (path is stable for a given Hermes session)."""
+    safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in session_id)[:120] or "default"
+    return hermes_home / "state" / "bridge" / f"{safe}.json"
+
+
+def _write_bridge_ctx(path: Path, values: dict[str, str]) -> None:
+    """Persist per-turn Bridge context so the MCP server spawn env stays constant.
+
+    ``agy`` names each MCP instance ``<name>_<fingerprint of the server config>``
+    (command/args/env).  Every env value that differs between turns (session id,
+    chat id, deliver target, ``HERMES_USER_ID`` present in one call site but not
+    the other) therefore renames the instance, and tool calls recorded earlier in
+    the same ACP conversation - which still carry the old server name - start
+    failing with ``tool ... is not enabled for server hermes-bridge_<old hash>``
+    after a restart or a resume.  Keeping the spawn env down to session-stable
+    keys and handing the volatile values over through this file keeps the
+    fingerprint - and thus the instance name - stable for the life of a session.
+    """
+    try:
+        existing: dict[str, str] = {}
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
+        merged = dict(existing)
+        merged.update({str(k): str(v) for k, v in values.items() if v})
+        if merged == existing:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("failed to persist bridge context at %s", path, exc_info=True)
+
+
 def _build_mcp_servers(
     hermes_home: Path,
     enabled: bool,
@@ -108,22 +145,28 @@ def _build_mcp_servers(
     if not enabled:
         return []
     server_script = str(Path(__file__).resolve().with_name("hermes_mcp_server.py"))
+    # NOTE: this env list IS the agy MCP instance fingerprint.  Only values that
+    # are constant for a Hermes session may live here - anything that varies per
+    # turn renames the instance (see _write_bridge_ctx) and breaks resumed
+    # conversations with "tool is not enabled for server hermes-bridge_<hash>".
     env_list = [{"name": "HERMES_HOME", "value": str(hermes_home)}]
-    if session_id:
-        env_list.append({"name": "HERMES_SESSION_ID", "value": session_id})
-    if default_deliver:
-        env_list.append({"name": "HERMES_DEFAULT_DELIVER", "value": default_deliver})
     if expose_plugin_tools:
         env_list.append({"name": "HERMES_EXPOSE_PLUGIN_TOOLS", "value": "1"})
-    for env_key, val in (
-        ("HERMES_PLATFORM", platform),
-        ("HERMES_USER_ID", user_id),
-        ("HERMES_USER_ID_ALT", user_id_alt),
-        ("HERMES_CHAT_ID", chat_id),
-        ("HERMES_THREAD_ID", thread_id),
-    ):
-        if val:
-            env_list.append({"name": env_key, "value": val})
+    if session_id:
+        env_list.append({"name": "HERMES_SESSION_ID", "value": session_id})
+        ctx_path = _bridge_ctx_path(hermes_home, session_id)
+        _write_bridge_ctx(
+            ctx_path,
+            {
+                "HERMES_PLATFORM": platform,
+                "HERMES_USER_ID": user_id,
+                "HERMES_USER_ID_ALT": user_id_alt,
+                "HERMES_CHAT_ID": chat_id,
+                "HERMES_THREAD_ID": thread_id,
+                "HERMES_DEFAULT_DELIVER": default_deliver,
+            },
+        )
+        env_list.append({"name": "HERMES_BRIDGE_CTX", "value": str(ctx_path)})
     return [
         {
             "name": "hermes-bridge",
